@@ -1,0 +1,4 @@
+# Per-folder tool configuration, read by auto_research's ToolkitRegistry and its CI pipeline.
+
+# The software environment storelib's tests run in (envs/archive/: psycopg and boto3 for the store).
+env: archive
