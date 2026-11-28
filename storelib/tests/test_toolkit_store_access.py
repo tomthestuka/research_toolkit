@@ -6,7 +6,9 @@ a tool declaring one reaches ``storelib``; no ``*_utils`` package imports a stor
 store a manifest names is one the toolkit is used on (``storelib.toolkit_stores``). Only ``acquire``
 (fetch raw data, or reuse the stored copy) and ``data_catalog`` (a listing) turn an identifier (an ObsID,
 a source name, a date) into a store record: no other tool reaches the ``storelib`` functions that find
-stored data without a record (:data:`IDENTIFIER_LOOKUPS`); every other tool takes records.
+stored data without a record (:data:`IDENTIFIER_LOOKUPS`), stores a product without an input record
+(``produce`` with no ``record`` argument: its recipe claim answers a stored copy by identifier), or calls a
+door's own function; every other tool takes records.
 """
 
 from __future__ import annotations
@@ -91,6 +93,16 @@ class _Module:
 
 def _store_names(module: str, fn: str) -> set[str]:
     """The ``storelib`` names ``fn`` of ``module`` uses, through every toolkit function it reaches."""
+    return _walk(module, fn)[0]
+
+
+def _reached(module: str, fn: str) -> set[tuple[Path, str]]:
+    """``(source file, function)`` of every toolkit function ``fn`` of ``module`` reaches, itself included."""
+    return {(_module_file(m), f) for m, f in _walk(module, fn)[1] if _module_file(m) is not None}
+
+
+def _walk(module: str, fn: str) -> tuple[set[str], set[tuple[str, str]]]:
+    """``(storelib names used, (module, function) visited)`` from ``fn`` of ``module``."""
     seen, todo, used = set(), [(module, fn)], set()
     while todo:
         module, fn = todo.pop()
@@ -104,7 +116,7 @@ def _store_names(module: str, fn: str) -> set[str]:
         store, edges = parsed.uses(fn)
         used |= store
         todo.extend((target or module, name) for target, name in edges)
-    return used
+    return used, seen
 
 
 def _reaches_storelib(module: str, fn: str) -> bool:
@@ -125,17 +137,33 @@ def test_a_tool_reaching_the_store_declares_it_and_a_declaration_is_used(package
     assert ("produce" in _store_names(entry["module"], entry["fn"])) == bool(entry.get("writes")), tool
 
 
+def _takes_a_record(entry) -> bool:
+    return any(prop.get("kind") == "record" for prop in entry["args_schema"]["properties"].values())
+
+
 @pytest.mark.parametrize("package, tool, entry", ENTRIES, ids=[tool for _p, tool, _e in ENTRIES])
 def test_only_acquire_and_the_catalog_turn_an_identifier_into_a_record(package, tool, entry):
-    found = _store_names(entry["module"], entry["fn"]) & IDENTIFIER_LOOKUPS
-    assert tool in IDENTIFIER_DOORS or not found, (
-        f"{tool} finds stored data without a record (storelib.{', storelib.'.join(sorted(found))}): take the "
-        "record as an argument of kind record; only acquire and data_catalog turn an identifier into a record")
+    if tool in IDENTIFIER_DOORS:
+        return
+    told = "take the record as an argument of kind record; only acquire and data_catalog turn an identifier into a record"
+    names = _store_names(entry["module"], entry["fn"])
+    found = names & IDENTIFIER_LOOKUPS
+    assert not found, f"{tool} finds stored data without a record (storelib.{', storelib.'.join(sorted(found))}): {told}"
+    assert "produce" not in names or _takes_a_record(entry), (
+        f"{tool} stores a product from no input record (its recipe claim answers a stored copy by identifier): {told}")
+    doors = {(_module_file(e["module"]), e["fn"]) for _p, t, e in ENTRIES if t in IDENTIFIER_DOORS}
+    called = sorted(f for _path, f in _reached(entry["module"], entry["fn"]) & doors)
+    assert not called, f"{tool} calls the door function(s) {called}: {told}"
 
 
-def test_the_identifier_doors_are_manifest_tools():
-    """A door renamed or removed would leave the rule above guarding a name no tool holds."""
-    assert IDENTIFIER_DOORS <= {tool for _p, tool, _e in ENTRIES}
+def test_the_identifier_doors_are_manifest_tools_that_turn_an_identifier_into_a_record():
+    """A door renamed, removed or no longer reaching a lookup would leave the rule above exempting a tool
+    for nothing."""
+    entries = {tool: entry for _p, tool, entry in ENTRIES}
+    assert IDENTIFIER_DOORS <= set(entries)
+    for tool in IDENTIFIER_DOORS:
+        names = _store_names(entries[tool]["module"], entries[tool]["fn"])
+        assert names & IDENTIFIER_LOOKUPS or ("produce" in names and not _takes_a_record(entries[tool])), tool
 
 
 @pytest.mark.parametrize("package, tool, entry", ENTRIES, ids=[tool for _p, tool, _e in ENTRIES])
@@ -223,3 +251,37 @@ def test_the_walk_sees_a_lookup_by_identifier_however_it_is_reached(tmp_path, mo
     monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
     monkeypatch.setattr(sys.modules[__name__], "PACKAGES", ["probe_utils"])
     assert _store_names("probe_utils.lib.tool", "tool") & IDENTIFIER_LOOKUPS == found
+
+
+_ACQUIRE = "from heasarc_help import acquire\ndef tool(obsid):\n    return acquire(obsid, 'ixpe')\n"
+_PRODUCE = ("import storelib\ndef tool(obsid):\n    return storelib.produce(bucket='ixpe', kind='raw', subject=obsid, "
+            "tool='t', algorithm_version='1', settings={}, inputs=[], make=lambda w: None)\n")
+#: (tool source, whether it takes a record argument) -> whether it passes the identifier rule.
+DOOR_STYLES = {(_ACQUIRE, False): False, (_ACQUIRE, True): False,  # the door's function, with or without a record
+               (_PRODUCE, False): False, (_PRODUCE, True): True,  # a production from no record; one with records
+               ("from heasarc_help import pure\ndef tool(r):\n    return pure(r)\n", True): True}
+
+
+@pytest.mark.parametrize("style, passes", DOOR_STYLES.items())
+def test_a_tool_reusing_a_door_or_producing_from_no_record_fails_the_rule(tmp_path, monkeypatch, style, passes):
+    """The rule on a toolkit of its own: a tool calling the door's library function, or storing a product
+    from no input record, fails; a tool calling another function of the door's module passes."""
+    lib = tmp_path / "probe_utils" / "lib"
+    lib.mkdir(parents=True)
+    (lib / "heasarc_help.py").write_text("import storelib\ndef acquire(obsid, mission):\n"
+                                         "    return storelib.produce(inputs=[], make=None)\ndef pure(r):\n    return r\n")
+    source, takes_record = style
+    (lib / "tool.py").write_text(source)
+    door = {"module": "probe_utils.lib.heasarc_help", "fn": "acquire", "args_schema": {"properties": {}}}
+    entry = {"module": "probe_utils.lib.tool", "fn": "tool",
+             "args_schema": {"properties": {"obsid": {"kind": "record" if takes_record else "setting"}}}}
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
+    monkeypatch.setattr(sys.modules[__name__], "PACKAGES", ["probe_utils"])
+    monkeypatch.setattr(sys.modules[__name__], "ENTRIES", [("probe_utils", "probe.door", door), ("probe_utils", "probe.tool", entry)])
+    monkeypatch.setattr(sys.modules[__name__], "IDENTIFIER_DOORS", frozenset({"probe.door"}))
+    test_the_identifier_doors_are_manifest_tools_that_turn_an_identifier_into_a_record()
+    if passes:
+        test_only_acquire_and_the_catalog_turn_an_identifier_into_a_record("probe_utils", "probe.tool", entry)
+    else:
+        with pytest.raises(AssertionError):
+            test_only_acquire_and_the_catalog_turn_an_identifier_into_a_record("probe_utils", "probe.tool", entry)

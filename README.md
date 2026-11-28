@@ -90,7 +90,8 @@ entry (`writes`, `reads`, or a `record` argument). The toolkit names the stores 
 (`storelib/tool_config.yaml`, `stores: [db]`), and `storelib` refuses a record naming another store than
 the one the process's keys reach (`TOOLKIT_STORE`) or a store the toolkit does not name. Only `acquire`
 (fetch raw data, or reuse the stored copy) and `data_catalog` (a listing) turn an identifier (an ObsID,
-a source name, a date) into a record; every other tool takes records.
+a source name, a date) into a record; every other tool takes records (it calls no door's function and
+stores products only from input records).
 `storelib/tests/test_toolkit_store_access.py` checks the declarations and these doors against the code. `catalog_utils.data_catalog` lists the products with their records; `heasarc_utils.acquire` stores a
 download; `xspec_utils.load_data` takes the records of the products it loads.
 

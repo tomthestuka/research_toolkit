@@ -118,7 +118,8 @@ touch. State briefly what you intend to change and which READMEs you will update
                        #   lib/ fn: {module, fn, description, args_schema, returns}
     session.py         #   science-stack-dependent wrappers; imported ONLY in the REPL subprocess
   tool_config.yaml     #   per-package runtime config: per-tool call timeouts, and `env: <id>` —
-                       #   the software environment the package's tools run in (§6b)
+                       #   the software environment the package's tools run in (§6b); storelib's
+                       #   also names the stores the toolkit is used on (`stores:`, §7)
   README.md            #   the module briefing (§3)
   tests/               #   tests that ship with the toolkit
 ```
@@ -249,11 +250,12 @@ envs/<id>/
   (`writes`, `reads`, or a `record` argument); no `*_utils` package opens a store client itself. **One
   door from identifier to record:** only `acquire` (fetch raw data, or reuse the stored copy) and
   `data_catalog` (a listing, navigation) turn an identifier (an ObsID, a source name, a date) into a
-  store record; every other tool takes records, and reaches neither `storelib.connect` nor
-  `storelib.client`. **The store check:** the toolkit names the stores it is used on
+  store record; every other tool takes records: it reaches neither `storelib.connect` nor
+  `storelib.client`, calls no door's function, and stores a product only from input records (a tool
+  calling `storelib.produce` has a `record` argument). **The store check:** the toolkit names the stores it is used on
   (`storelib/tool_config.yaml` `stores:`); `storelib` refuses a record naming another store than
-  `TOOLKIT_STORE`, or a store the toolkit does not name, and every manifest `writes`/`reads` names one
-  of them. `storelib/tests/test_toolkit_store_access.py` checks the declarations and the doors against
+  `TOOLKIT_STORE`, or a store the toolkit does not name (a client or catalog connection of a process on
+  such a store too), and every manifest `writes`/`reads` names one of them. `storelib/tests/test_toolkit_store_access.py` checks the declarations and the doors against
   the code.
 
 ---
@@ -325,3 +327,6 @@ envs/<id>/
   every `storelib` read and write refuses a record of another store than `TOOLKIT_STORE` or of a store
   the toolkit does not name); both checked by `storelib/tests/test_toolkit_store_access.py` and
   `storelib/tests/test_store.py`.
+- 2026-11-28 — §7 (stateless review): the identifier rule also refuses a tool calling a door's function
+  and a tool calling `storelib.produce` without a `record` argument; `storelib.client`/`connect` refuse a
+  process on a store the toolkit does not name; §5's `tool_config.yaml` line names `stores:`.

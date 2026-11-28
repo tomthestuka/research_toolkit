@@ -55,7 +55,7 @@ tool process (jailed; AWS_* + PG* + TOOLKIT_STORE from the runtime, AR_TOOLKIT_C
 - **The store check.** The toolkit names the stores it is used on in this package's `tool_config.yaml`
   (`stores: [db]`, `toolkit_stores()`). Every read (`resolve`, `stage_in`, `read_range`, `remote`,
   `open_remote`) and every write (`produce`: its store and each input record) refuses, before any
-  client is made, a record naming another store than `TOOLKIT_STORE`, and a process whose
+  client is made, and every `client()` and `connect()` (the data catalog lists through one) refuses, a record naming another store than `TOOLKIT_STORE`, and a process whose
   `TOOLKIT_STORE` the toolkit does not name; the refusal names both stores (`reachable(record)`). A
   reuse whose recorded product names another store is refused too. Every manifest `writes`/`reads`
   names one of the toolkit's stores (`tests/test_toolkit_store_access.py`).
@@ -186,3 +186,7 @@ auto_research's CI pipeline, or its `tests/test_toolkit_store.py`).
   `tests/test_toolkit_store_access.py`: every manifest `writes`/`reads` names a toolkit store; only
   `acquire` and `data_catalog` reach `storelib.connect` or `storelib.client` (the functions that find
   stored data without a record; user ruling 2), checked on the tools and on a probe package.
+- 2026-11-28 — Stateless review fixes: `client()`, the completion client and `connect()` refuse a process on
+  a store the toolkit does not name (the data catalog listed through `connect()` unchecked); the
+  identifier rule also fails a tool calling a door's function (`acquire`, `data_catalog`) or calling
+  `produce` without a `record` argument, and each door must reach a lookup; probe-package tests for both.

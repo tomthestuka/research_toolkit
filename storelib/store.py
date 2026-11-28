@@ -8,7 +8,8 @@ product carries. It reads no credentials file and no configuration.
 
 Every read and write names the store it reaches: a record naming another store than this process's
 keys reach (``TOOLKIT_STORE``), or a store this toolkit is not used on (``stores:`` in this package's
-``tool_config.yaml``, :func:`toolkit_stores`), is refused before the store is asked.
+``tool_config.yaml``, :func:`toolkit_stores`), is refused before the store is asked; so is every client
+and catalog connection (:func:`client`, :func:`connect`) of a process on a store the toolkit does not name.
 
 Reading (every read names a version):
 
@@ -102,8 +103,10 @@ def _require(names) -> None:
 
 def client():
     """A boto3 S3 client from the environment: path-style addressing, the request checksum sent only
-    where this module names one, every response checksum the client knows checked."""
+    where this module names one, every response checksum the client knows checked. Refused on a store
+    the toolkit is not used on (:func:`toolkit_stores`)."""
     _require(_S3_VARIABLES)
+    _declared(store_name())
     import boto3
     from botocore.config import Config
 
@@ -117,6 +120,7 @@ def _completion_client():
     """The client a multipart completion is sent with: :data:`COMPLETE_TIMEOUT_S` to read the answer and
     no retry (a completion retried after a timeout is answered 200 without its version id)."""
     _require(_S3_VARIABLES)
+    _declared(store_name())
     import boto3
     from botocore.config import Config
 
@@ -128,8 +132,10 @@ def _completion_client():
 
 
 def connect():
-    """An autocommit psycopg connection to the store's catalog, as libpq's ``PG*`` variables name it."""
+    """An autocommit psycopg connection to the store's catalog, as libpq's ``PG*`` variables name it;
+    refused on a store the toolkit is not used on (:func:`toolkit_stores`)."""
     _require(_PG_VARIABLES)
+    _declared(store_name())
     import psycopg
 
     return psycopg.connect("", autocommit=True)

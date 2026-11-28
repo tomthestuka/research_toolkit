@@ -112,6 +112,12 @@ def test_a_process_on_a_store_the_toolkit_is_not_used_on_reads_and_writes_nothin
     for act in [*_reads(record, tmp_path), _production(record), _production()]:
         with pytest.raises(storelib.StoreError, match=said):
             act()
+    # A bare client or catalog connection too (the data catalog lists through one), once its keys are set.
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_ENDPOINT_URL_S3", "PGHOST", "PGUSER", "PGDATABASE"):
+        monkeypatch.setenv(name, "x")
+    for connect in (storelib.client, st._completion_client, storelib.connect):
+        with pytest.raises(storelib.StoreError, match=said):
+            connect()
 
 
 @pytest.mark.parametrize("text", ["env: archive\n", "stores: []\n", "stores: [db, ' ']\n", "stores: db\n", ": :\n"])
@@ -301,6 +307,7 @@ def test_a_process_whose_store_is_unnamed_claims_nothing(store, tmp_path, monkey
     monkeypatch.delenv("TOOLKIT_STORE")
     with pytest.raises(storelib.StoreError, match="TOOLKIT_STORE unset"):
         _produce(store, _writer({"a.txt": b"x"}))
+    monkeypatch.setenv("TOOLKIT_STORE", store["store"])
     with storelib.connect() as conn:
         assert conn.execute("SELECT count(*) FROM catalog.product WHERE subject = %s",
                             (f"s{store['tag']}",)).fetchone()[0] == 0
