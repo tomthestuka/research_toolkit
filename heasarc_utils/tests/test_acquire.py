@@ -128,6 +128,7 @@ def test_acquire_stores_the_observation_as_a_raw_product(archive, tmp_path, miss
     assert sorted(str(p.relative_to(folder)) for p in folder.rglob("*") if p.is_file()) == sorted(
         [level2, "auxil/extra.txt", "recipe.json"])
     assert summary["archive"]["software_version"] == "Hea_test_V6.36" and summary["archive"]["public"] is True
+    assert set(summary) <= _declared_keys(), "every returned key declares its role"
 
 
 def test_a_repeat_acquire_is_answered_from_the_store_and_a_reprocessing_downloads_afresh(archive):
@@ -211,6 +212,32 @@ def test_timeout_default_in_every_layer():
         assert inspect.signature(fn).parameters["timeout_s"].default == 1800.0, fn.__name__
 
 
+def _declared_keys() -> set:
+    """The top-level keys the manifest's ``returns`` names."""
+    from heasarc_utils.skills import TOOL_MANIFEST
+
+    return {p.split("/")[1] for p in TOOL_MANIFEST[TOOL]["returns"] if p.startswith("/") and p.count("/") == 1}
+
+
+def test_the_manifest_declares_the_role_of_what_acquire_returns():
+    from heasarc_utils.skills import TOOL_MANIFEST
+
+    entry = TOOL_MANIFEST[TOOL]
+    returns, arguments = entry["returns"], entry["args_schema"]["properties"]
+    assert returns["$stdout"] == "log" and "$products" not in returns  # no output argument
+    for pattern, role in returns.items():
+        if isinstance(role, dict):
+            assert role["role"] == "echo" and role["of"] in arguments, pattern
+        elif not pattern.startswith("$"):
+            assert role in ("measured", "constant"), pattern
+    # The identifiers a call was given come back as echoes; the record the store made is measured,
+    # but its bucket is the mission given and its store the process's.
+    assert returns["/obsid"] == {"role": "echo", "of": "obsid"} and returns["/record"] == "measured"
+    assert returns["/*/bucket"] == {"role": "echo", "of": "mission"} and returns["/*/store"] == "constant"
+    assert _declared_keys() >= {"obsid", "mission", "record", "level2_evt", "downloaded", "locked", "archive",
+                                "files", "days_until_public", "note"}
+
+
 def test_the_manifest_names_the_tool_its_version_and_its_store():
     from heasarc_utils.skills import TOOL_MANIFEST
 
@@ -235,6 +262,7 @@ def test_an_encrypted_download_is_stored_locked_and_not_fetched_again_until_publ
     first = acquire(obsid, "ixpe")
     assert first["locked"] is True and first["downloaded"] is True and "proprietary" in first["note"]
     assert first["level2_evt"]["key"].endswith(".fits.gz.gpg") and 71 <= first["days_until_public"] <= 73
+    assert set(first) <= _declared_keys(), "every returned key declares its role"
 
     again = acquire(obsid, "ixpe")
     assert len(downloads) == 1 and again["downloaded"] is False and again["locked"] is True

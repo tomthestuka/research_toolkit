@@ -25,14 +25,17 @@ from xspec import AllData, AllModels, Fit, Xset
 import xspec_help  # human-authored lib; on sys.path via xspec_utils/__init__.py
 
 
-def run_fit(n_iterations: int = 100, log_path: str | None = None) -> dict:
+def run_fit(indices: dict, n_iterations: int = 100, log_path: str | None = None) -> dict:
     """Run XSPEC Fit.perform() on the current session and return fit statistics.
 
-    Call after load_data + fit_tbabs_hss (or fit_tbfeo_hss) to refine
-    convergence. May be called multiple times until stat/dof stabilises.
+    Call after load_data + fit_tbfeo_hss to refine convergence. May be called
+    multiple times until stat/dof stabilises.
 
     Parameters
     ----------
+    indices : dict
+        Return value of load_data; the fit runs only while the session holds the
+        data it names (``xspec_help.check_mark``).
     n_iterations : int
         XSPEC Fit.nIterations. Default 100.
     log_path : str or None
@@ -40,9 +43,10 @@ def run_fit(n_iterations: int = 100, log_path: str | None = None) -> dict:
 
     Returns
     -------
-    dict with fit_stat, dof, stat_per_dof, stdout, exit_code, and products
-    naming the log when log_path is given.
+    dict with fit_stat, dof, stat_per_dof, free (``xspec_help.free_parameters``),
+    stdout, exit_code, and products naming the log when log_path is given.
     """
+    xspec_help.check_mark(indices)
     if log_path:
         Xset.openLog(log_path)
     try:
@@ -55,35 +59,42 @@ def run_fit(n_iterations: int = 100, log_path: str | None = None) -> dict:
     dof = Fit.dof
     stat = Fit.statistic
     per_dof = stat / dof if dof > 0 else None
+    free = xspec_help.free_parameters()
     result = {
-        "stdout": f"Fit complete: stat={stat} dof={dof} stat/dof={per_dof}",
+        "stdout": f"Fit complete: stat={stat} dof={dof} stat/dof={per_dof}\n{xspec_help.free_lines(free)}",
         "fit_stat": stat,
         "dof": dof,
         "stat_per_dof": per_dof,
+        "free": free,
         "exit_code": 0,
     }
     if log_path:
-        result["stdout"] += f"; fit log in {log_path}"
+        result["stdout"] += f"\nFit log in {log_path}"
         result["products"] = [{"path": str(log_path), "caption": "XSPEC Fit.perform() log"}]
     return result
 
 
-def xspec_status() -> dict:
+def xspec_status(indices: dict) -> dict:
     """Return the current XSPEC session state: loaded spectra, model, fit statistics.
 
-    Call at any point to verify session progress. Returns a structured dict.
-    Use xspec_help.audit_paths() for the full file-path / count-rate table.
+    Call at any point after load_data to verify session progress; it answers only
+    while the session holds the data *indices* (load_data's result) names.
+    Returns a structured dict. Use xspec_help.audit_paths() for the full file-path /
+    count-rate table.
 
     Returns
     -------
-    dict with n_spectra, model_expression, fit_stat, dof, stat_per_dof,
+    dict with n_spectra, n_groups, model_expression, fit_stat, dof, stat_per_dof,
     stdout, exit_code.
     """
+    xspec_help.check_mark(indices)
     n_groups = AllData.nGroups
+    n_spectra = AllData.nSpectra
     if n_groups == 0:
         return {
             "stdout": "No spectra loaded.",
             "n_spectra": 0,
+            "n_groups": 0,
             "model_expression": None,
             "fit_stat": None,
             "dof": None,
@@ -102,7 +113,7 @@ def xspec_status() -> dict:
         stat = None
         dof = None
 
-    lines = [f"Loaded spectra: {n_groups} group(s)"]
+    lines = [f"Loaded spectra: {n_spectra} in {n_groups} data group(s)"]
     if model_expr:
         lines.append(f"Model: {model_expr}")
     else:
@@ -112,7 +123,8 @@ def xspec_status() -> dict:
 
     return {
         "stdout": "\n".join(lines),
-        "n_spectra": n_groups,
+        "n_spectra": n_spectra,
+        "n_groups": n_groups,
         "model_expression": model_expr,
         "fit_stat": stat,
         "dof": dof,
@@ -138,7 +150,8 @@ def plot_fit(
     Parameters
     ----------
     indices : dict
-        Return value of load_data.
+        Return value of load_data; the plot is drawn only while the session holds
+        the data it names (``xspec_help.check_mark``).
     save_path : str or None
         Full output PNG path ('.png' appended when missing). Auto-generated
         timestamped file if None.
@@ -155,6 +168,7 @@ def plot_fit(
     -------
     dict with figures (one entry), stdout, exit_code.
     """
+    xspec_help.check_mark(indices)
     if AllData.nGroups == 0:
         return {"exit_code": 1, "stderr": "No spectra loaded. Call load_data first.", "stdout": ""}
 
@@ -212,7 +226,7 @@ def plot_fit(
 
 def plot_iqu(
     indices: dict,
-    e_bins: list | None = None,
+    e_bins: list = [2.0, 3.0, 4.0, 5.0, 6.0, 8.0],
     save_path_prefix: str | None = None,
     title_prefix: str | None = None,
 ) -> dict:
@@ -225,9 +239,10 @@ def plot_iqu(
     Parameters
     ----------
     indices : dict
-        Return value of load_data (must contain 'IXPE').
-    e_bins : list of float or None
-        Energy bin edges in keV. Default [2, 3, 4, 5, 6, 8].
+        Return value of load_data (must contain 'IXPE'); the plot is drawn only
+        while the session holds the data it names (``xspec_help.check_mark``).
+    e_bins : list of float
+        Energy bin edges in keV. Default [2, 3, 4, 5, 6, 8], the manifest's declared default.
     save_path_prefix : str or None
         Base path; '_DU1.png', '_DU2.png', etc. are appended per DU.
         Auto-generated timestamped prefix if None.
@@ -238,6 +253,7 @@ def plot_iqu(
     -------
     dict with figures (one entry per DU), stdout, exit_code.
     """
+    xspec_help.check_mark(indices)
     if AllData.nGroups == 0:
         return {"exit_code": 1, "stderr": "No spectra loaded. Call load_data first.", "stdout": ""}
 
@@ -252,7 +268,6 @@ def plot_iqu(
     if not iqu_groups:
         return {"exit_code": 1, "stderr": "No IXPE data found in indices.", "stdout": ""}
 
-    _e_bins = e_bins or [2.0, 3.0, 4.0, 5.0, 6.0, 8.0]
     _title_prefix = title_prefix or ""
 
     if save_path_prefix is None:
@@ -262,7 +277,7 @@ def plot_iqu(
         save_path_prefix = save_path_prefix[:-4]
     os.makedirs(os.path.dirname(os.path.abspath(save_path_prefix)), exist_ok=True)
 
-    du_figs = xspec_help.plot_iqu_decomp(iqu_groups, _e_bins, title_prefix=_title_prefix)
+    du_figs = xspec_help.plot_iqu_decomp(iqu_groups, e_bins, title_prefix=_title_prefix)
     du_names = list(iqu_groups.keys())
 
     figures = []

@@ -10,13 +10,19 @@ never duplicated here — tool entries that wrap lib/ functions point directly a
 "xspec_utils.lib.xspec_help" as their module.
 
 Workflow (all steps share the persistent XSPEC session):
-  1. load_data      — load multi-instrument spectra; returns indices dict
+  1. load_data      — load multi-instrument spectra; returns indices dict (with the session's mark;
+                      every later step takes it and runs only while the session holds that data)
   2. fit_tbfeo_hss  — set Cyg X-1 HSS tbfeo*plabs model and fit
   3. run_fit        — refine convergence with Fit.perform()
   4. xspec_status   — query session state (spectra, model, fit stats)
   5. plot_fit       — save broadband spectrum+residuals PNG (one file)
      plot_iqu       — save per-DU Stokes IQU panels (one file per DU)
-  6. group_pha      — pre-process PHA grouping (no XSPEC required)
+  6. group_pha      — pre-process PHA grouping of a stored product's file (no XSPEC session)
+
+Each entry declares "returns": the role of every key it returns ("measured": computed from data;
+{"role": "echo", "of": <argument(s)>}: a copy of arguments or computed from them alone; "constant": a
+value of the code) and of its text outputs ("$stdout", "$products": "measured" when their numbers are
+results, "log" otherwise). A code value that shapes a result is an argument with a declared default.
 """
 
 from __future__ import annotations
@@ -36,7 +42,9 @@ TOOL_MANIFEST: dict = {
             "(skip any not present). This is NOT the same as the cross-calibration reference, "
             "which fit_* selects internally (NuSTAR by default). "
             "Returns dict: instrument → obsid → detector → [XSPEC spectrum indices]. "
-            "Pass this indices dict unchanged to fit_*, xspec_status, plot_fit, and plot_iqu. "
+            "Pass this indices dict unchanged to fit_*, run_fit, xspec_status, plot_fit and plot_iqu: its "
+            "'mark' names the data this call loaded, and those tools run only while the XSPEC session still "
+            "holds it (call load_data again after any other load). "
             "On first load XSPEC prints harmless warnings about unresolved response-file "
             "paths (arf/rmf are loaded explicitly) — ignore them. For bright sources like "
             "Cyg X-1, NuSTAR/NICER background is None by design — not an error or missing data. "
@@ -87,20 +95,59 @@ TOOL_MANIFEST: dict = {
                         "NuSTAR order. Required when the epoch has 'NuSTAR'."
                     ),
                 },
+                "ixpe_erange": {
+                    "kind": "parameter",
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "description": "[lo, hi] energy range in keV noticed for each IXPE spectrum. Default [2, 8].",
+                    "default": [2.0, 8.0],
+                },
+                "nicer_erange": {
+                    "kind": "parameter",
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "description": "[lo, hi] energy range in keV noticed for each NICER spectrum. Default [1, 10].",
+                    "default": [1.0, 10.0],
+                },
+                "nustar_erange": {
+                    "kind": "parameter",
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "description": "[lo, hi] energy range in keV noticed for each NuSTAR spectrum. Default [4, 50].",
+                    "default": [4.0, 50.0],
+                },
+                "nustar_use_bkg": {
+                    "kind": "setting",
+                    "type": "boolean",
+                    "description": (
+                        "Load each NuSTAR background spectrum. Default false: clean background regions "
+                        "are often unavailable for bright sources such as Cyg X-1."
+                    ),
+                    "default": False,
+                },
                 "clear_existing": {
                     "kind": "setting",
                     "type": "boolean",
                     "description": (
                         "Call AllData.clear() + AllModels.clear() before loading. Default true."
                     ),
+                    "default": True,
                 },
                 "chatter": {
                     "kind": "setting",
                     "type": "boolean",
                     "description": "Print file paths and loading summaries. Default false.",
+                    "default": False,
                 },
             },
             "required": ["epoch"],
+        },
+        "returns": {
+            "$stdout": "log",
+            "/IXPE": {"role": "echo", "of": "epoch"},
+            "/NICER": {"role": "echo", "of": "epoch"},
+            "/NuSTAR": {"role": "echo", "of": "epoch"},
+            "/mark": "measured",
         },
     },
 
@@ -111,7 +158,11 @@ TOOL_MANIFEST: dict = {
         "description": (
             "Define and fit constant*tbfeo*plabs*(polconst*diskbb + polconst*relxillCp) "
             "for Cyg X-1 HSS with polarized absorption. "
-            "Pass indices from load_data. Returns fit_stat and dof, and the fit log "
+            "Pass indices from load_data; the fit runs only while the session holds the data they name. "
+            "The model starts from 'start' (initial values and frozen flags) and its reference data group "
+            "from 'spec_pref'. Returns fit_stat, dof and 'free': every free parameter at the best fit, "
+            "{'model': {data group: {'<component>.<parameter>': {'value', 'sigma'}}}, 'response': "
+            "{spectrum: {'gain.<parameter>': {'value', 'sigma'}}}}, also printed; and the fit log "
             "(the full model and fit summary) as a product."
         ),
         "args_schema": {
@@ -133,9 +184,83 @@ TOOL_MANIFEST: dict = {
                         "the XSPEC model and fit summary (AllModels.show, Fit.show)."
                     ),
                 },
-                "audit_data": {"kind": "setting", "type": "boolean", "description": "Audit loaded data before fitting. Default true."},
+                "audit_data": {
+                    "kind": "setting",
+                    "type": "boolean",
+                    "description": "Audit loaded data before fitting. Default true.",
+                    "default": True,
+                },
+                "spec_pref": {
+                    "kind": "setting",
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Instrument preference for the reference data group: the first instrument listed "
+                        "that the indices hold gives the reference group (its first spectrum's data group), "
+                        "which takes start's 'reference_group'. Default ['NuSTAR', 'NICER', 'IXPE']."
+                    ),
+                    "default": ["NuSTAR", "NICER", "IXPE"],
+                },
+                "n_iterations": {
+                    "kind": "setting",
+                    "type": "integer",
+                    "description": "XSPEC Fit.nIterations for the fit. Default 10 (XSPEC's own).",
+                    "default": 10,
+                },
+                "start": {
+                    "kind": "parameter",
+                    "type": "object",
+                    "additionalProperties": True,
+                    "description": (
+                        "The parameters' start: {'group1': ..., 'reference_group': ..., 'other_groups': ...}. "
+                        "'group1' is set on data group 1's model, which the other groups follow through "
+                        "XSPEC's default links; 'reference_group' on the reference group (see spec_pref); "
+                        "'other_groups' on every other group, each parameter named there unlinked first. "
+                        "Each maps '<component>.<parameter>' to {'values': a number, or XSPEC's [value, "
+                        "delta, min, bot, top, max], 'frozen': true|false}, either key optional (a "
+                        "key left out keeps XSPEC's setting); each group must name at least the parameters the default names. The default is the "
+                        "Cyg X-1 HSS start; to change one value, pass the whole default object with that "
+                        "value changed."
+                    ),
+                    "default": {
+                        "group1": {
+                            "plabs.coef": {"values": 1.0, "frozen": True},
+                            "polconst.psi": {"values": 63.0, "frozen": False},
+                            "polconst_6.psi": {"values": -27.0, "frozen": True},
+                            "polconst_6.A": {"values": 0.03},
+                            "TBfeo.nH": {"values": 0.40, "frozen": True},
+                            "diskbb.Tin": {"values": 0.43},
+                            "diskbb.norm": {"values": 1.3e5},
+                            "relxillCp.Incl": {"values": 37, "frozen": True},
+                            "relxillCp.a": {"values": 0.998, "frozen": True},
+                            "relxillCp.Rin": {"values": [-2.5, 0.05, -6.0, -6.0, -1.0, -1.0], "frozen": False},
+                            "relxillCp.Index1": {"values": [3.0, 0.1, 3.0, 3.0, 5.0, 9.0], "frozen": True},
+                            "relxillCp.gamma": {"values": 2.05, "frozen": False},
+                            "relxillCp.logxi": {"values": 3.0},
+                            "relxillCp.logN": {"values": 15.0, "frozen": True},
+                            "relxillCp.Afe": {"values": 7.0, "frozen": True},
+                            "relxillCp.kTe": {"values": 100.0, "frozen": True},
+                            "relxillCp.refl_frac": {"values": 1.0},
+                        },
+                        "reference_group": {
+                            "constant.factor": {"values": 1.0, "frozen": True},
+                            "plabs.index": {"frozen": True},
+                        },
+                        "other_groups": {
+                            "constant.factor": {"frozen": False},
+                            "plabs.index": {"values": [0.0, 0.1, -3.0, -3.0, 3.0, 3.0], "frozen": False},
+                        },
+                    },
+                },
             },
             "required": ["indices"],
+        },
+        "returns": {
+            "$stdout": "measured",
+            "$products": "log",
+            "/fit_stat": "measured",
+            "/dof": "measured",
+            "/free": "measured",
         },
     },
 
@@ -145,16 +270,26 @@ TOOL_MANIFEST: dict = {
         "fn": "run_fit",
         "description": (
             "Run XSPEC Fit.perform() to refine convergence after fit_tbfeo_hss. "
-            "Call multiple times until stat/dof stabilises. "
-            "Returns dict with fit_stat, dof, stat_per_dof, and the fit log as a product."
+            "Pass the indices load_data returned; the fit runs only while the session holds the data they "
+            "name. Call multiple times until stat/dof stabilises. "
+            "Returns dict with fit_stat, dof, stat_per_dof and 'free' (every free parameter at the best "
+            "fit with its sigma, shaped as fit_tbfeo_hss returns it, also printed), and the fit log "
+            "as a product."
         ),
         "args_schema": {
             "type": "object",
             "properties": {
+                "indices": {
+                    "kind": "data",
+                    "type": "object",
+                    "additionalProperties": True,
+                    "description": "The indices dict load_data returned, passed by reference to that result.",
+                },
                 "n_iterations": {
                     "kind": "setting",
                     "type": "integer",
                     "description": "XSPEC Fit.nIterations. Default 100.",
+                    "default": 100,
                 },
                 "log_path": {
                     "kind": "output",
@@ -164,7 +299,15 @@ TOOL_MANIFEST: dict = {
                     "description": "The fit log: XSPEC's verbose output of Fit.perform().",
                 },
             },
-            "required": [],
+            "required": ["indices"],
+        },
+        "returns": {
+            "$stdout": "measured",
+            "$products": "log",
+            "/fit_stat": "measured",
+            "/dof": "measured",
+            "/stat_per_dof": "measured",
+            "/free": "measured",
         },
     },
 
@@ -173,10 +316,31 @@ TOOL_MANIFEST: dict = {
         "module": "xspec_utils.skills.session",
         "fn": "xspec_status",
         "description": (
-            "Return current XSPEC session state: n_spectra, model_expression, "
-            "fit_stat, dof, stat_per_dof. Call at any point to verify session progress."
+            "Return current XSPEC session state: n_spectra, n_groups, model_expression, "
+            "fit_stat, dof, stat_per_dof. Pass the indices load_data returned; it answers only while the "
+            "session holds the data they name. Call at any point after load_data to verify session progress."
         ),
-        "args_schema": {"type": "object", "properties": {}, "required": []},
+        "args_schema": {
+            "type": "object",
+            "properties": {
+                "indices": {
+                    "kind": "data",
+                    "type": "object",
+                    "additionalProperties": True,
+                    "description": "The indices dict load_data returned, passed by reference to that result.",
+                },
+            },
+            "required": ["indices"],
+        },
+        "returns": {
+            "$stdout": "measured",
+            "/n_spectra": "measured",
+            "/n_groups": "measured",
+            "/model_expression": "constant",
+            "/fit_stat": "measured",
+            "/dof": "measured",
+            "/stat_per_dof": "measured",
+        },
     },
 
     # ── Plots ──────────────────────────────────────────────────────────────
@@ -185,8 +349,8 @@ TOOL_MANIFEST: dict = {
         "fn": "plot_fit",
         "description": (
             "Save a broadband spectrum+residuals panel for the current XSPEC session. "
-            "Accepts the indices dict from load_data to build per-instrument groups. "
-            "Produces exactly one PNG. "
+            "Accepts the indices dict from load_data to build per-instrument groups; it draws only while "
+            "the session holds the data they name. Produces exactly one PNG. "
             "Call after load_data and at least one fit step."
         ),
         "args_schema": {
@@ -210,6 +374,7 @@ TOOL_MANIFEST: dict = {
                     "kind": "setting",
                     "type": "string",
                     "description": "'ufspec' or 'data'. Default 'ufspec'.",
+                    "default": "ufspec",
                 },
                 "residuals": {
                     "kind": "setting",
@@ -226,6 +391,7 @@ TOOL_MANIFEST: dict = {
             },
             "required": ["indices"],
         },
+        "returns": {"$stdout": "log", "$products": "log"},
     },
 
     "research_toolkit.xspec_utils.plot_iqu": {
@@ -233,8 +399,8 @@ TOOL_MANIFEST: dict = {
         "fn": "plot_iqu",
         "description": (
             "Save per-DU Stokes I/Q/U decomposition panels for the current XSPEC session. "
-            "Accepts the indices dict from load_data; requires IXPE data. "
-            "Produces one PNG per DU (DU1, DU2, DU3). "
+            "Accepts the indices dict from load_data; requires IXPE data; it draws only while the session "
+            "holds the data they name. Produces one PNG per DU (DU1, DU2, DU3). "
             "Returns a figures list with one entry per DU. "
             "Call after load_data and at least one fit step."
         ),
@@ -272,6 +438,7 @@ TOOL_MANIFEST: dict = {
             },
             "required": ["indices"],
         },
+        "returns": {"$stdout": "log", "$products": "log"},
     },
 
     # ── PHA grouping (no XSPEC required) ──────────────────────────────────
@@ -279,18 +446,33 @@ TOOL_MANIFEST: dict = {
         "module": "xspec_utils.lib.xspec_help",
         "fn": "group_pha",
         "description": (
-            "Write a grouped copy of a PHA file with custom energy bin edges "
-            "derived from the file's own RMF EBOUNDS. No XSPEC required. "
-            "Load outfile into XSPEC instead of infile when coarser binning is needed. "
+            "Write a grouped copy of one PHA file of a stored product with custom energy bin edges "
+            "derived from the file's own RMF EBOUNDS. No XSPEC session required. The product is copied "
+            "from the data store into the working folder, checked against its recorded hashes. "
             "Returns the grouped file as a product; a relative RESPFILE, ANCRFILE or "
-            "BACKFILE name that resolves next to infile is written as that absolute path, so "
-            "the copy loads from any working folder. A response under an ixpeobssim CALDB is "
+            "BACKFILE name that resolves next to the file in the product is written as that absolute "
+            "path, so the copy loads from any working folder. A response under an ixpeobssim CALDB is "
             "read from the installed ixpeobssim's CALDB, written into the copy and named in stdout."
         ),
         "args_schema": {
             "type": "object",
             "properties": {
-                "infile": {"kind": "path", "type": "string", "description": "Input PHA file path."},
+                "pha": {
+                    "kind": "record",
+                    "description": (
+                        "The record of the product holding the PHA file, as the data catalog lists it "
+                        "(its key ends in recipe.json)."
+                    ),
+                },
+                "member": {
+                    "kind": "setting",
+                    "type": "string",
+                    "description": (
+                        "The PHA file's path inside the product, as its folder lays it out, e.g. "
+                        "'event_l2/ixpe01002901_det1_evt2_v01_src_pha1q.fits'; a wrong name is answered "
+                        "with the product's files."
+                    ),
+                },
                 "outfile": {
                     "kind": "output",
                     "shape": "file",
@@ -305,7 +487,8 @@ TOOL_MANIFEST: dict = {
                     "description": "Bin edges in keV, e.g. [2.0,3.0,4.0,5.0,6.0,8.0]. This argument is named 'e_edges' — not 'bin_edges' or 'edges'.",
                 },
             },
-            "required": ["infile", "e_edges"],
+            "required": ["pha", "member", "e_edges"],
         },
+        "returns": {"$stdout": "log", "$products": "measured"},
     },
 }

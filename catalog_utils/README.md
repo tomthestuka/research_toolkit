@@ -21,7 +21,9 @@ period).
   found among its files by `heasarc_utils`' mission profiles; its source name is read from the first
   two FITS headers by one version-pinned ranged GET (`storelib.client`), and only a name of printable
   characters outside the listing's own punctuation is shown, so header bytes cannot forge a line.
-- **`skills/__init__.py`** — `TOOL_MANIFEST` (pure data) wrapping `data_catalog`.
+- **`skills/__init__.py`** — `TOOL_MANIFEST` (pure data) wrapping `data_catalog`; it declares
+  `"returns": "navigation"`: the listing is where to look (records to pass on), never a value a
+  report rests on.
 - **`tool_config.yaml`** — `env: archive` (`envs/archive/`: psycopg, boto3).
 
 ## Interfaces / Usage
@@ -51,3 +53,6 @@ period).
   toolkit test's producer keys cannot act as).
 - 2026-11-10 — The manifest declares `reads: ["db"]` (it reads the store without a record argument);
   its tests seed their products through the host's seed channel.
+- 2026-11-28 — The manifest declares `"returns": "navigation"` (auto_research value boxes, row 2).
+- 2026-11-28 — The level-2 header read goes through `storelib.read_range` (the record's version), not
+  an S3 call of its own.

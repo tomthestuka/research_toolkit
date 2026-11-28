@@ -2,6 +2,9 @@
 
 Exposes TOOL_MANIFEST for ToolkitRegistry discovery. Pure-data module: no heavy imports here (the read
 logic in ``lib/catalog_read.py`` imports ``storelib`` only when the tool runs).
+
+``data_catalog`` declares ``"returns": "navigation"``: its listing is where to look (records to pass
+on), never a value a report rests on.
 """
 
 from __future__ import annotations
@@ -11,6 +14,7 @@ TOOL_MANIFEST = {
         "module": "catalog_utils.lib.catalog_read",
         "fn": "data_catalog",
         "reads": ["db"],
+        "returns": "navigation",
         "description": (
             "List the observation data and products the data store holds: one line per product with "
             "its ObsID, the source its event file names, its kind, its state and its record. Read it "

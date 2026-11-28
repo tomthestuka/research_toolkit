@@ -115,7 +115,7 @@ touch. State briefly what you intend to change and which READMEs you will update
     <domain>_help.py   #   the high-level, ABSTRACTED entry API a person calls (load_data, …)
   skills/              # ── AI-HALF: the runtime tool interface ──
     __init__.py        #   TOOL_MANIFEST — PURE DATA (no science imports); each entry wraps a
-                       #   lib/ fn: {module, fn, description, args_schema}
+                       #   lib/ fn: {module, fn, description, args_schema, returns}
     session.py         #   science-stack-dependent wrappers; imported ONLY in the REPL subprocess
   tool_config.yaml     #   per-package runtime config: per-tool call timeouts, and `env: <id>` —
                        #   the software environment the package's tools run in (§6b)
@@ -131,6 +131,14 @@ Invariants (they are *why* the split exists):
   are abstracted on purpose so error-prone choices (data-group order, gain linking, response
   paths) live inside tested code, not in per-call LLM arguments.
 - **`session.py` holds science-stack code**, imported only inside the REPL subprocess.
+- **Every entry declares `returns`** (root `README.md`, "Return roles"): the role of each returned key
+  (`measured`, `constant`, or an `echo` naming the argument(s) it comes from) and of its text outputs
+  (`$stdout`, and `$products` for a tool with an `output` argument: `measured` or `log`), or
+  `"navigation"` for a listing. A key the tool returns with no declared role, or a number a report must
+  quote from a text declared `log`, is a gap: return the number under its own key.
+- **A code value that shapes a result is a declared default:** an argument whose manifest `default`
+  equals the function's own signature default (a package test reads both), so every call records the
+  value it ran with; never a constant hidden in the function body.
 - A toolkit's `lib/` may be **synced/mirrored from a live working directory** (e.g.
   `xspec_utils/lib/` via a sync script — see the package docstring). Where so, **edit the
   upstream source, not the mirror**, and re-sync.
@@ -237,6 +245,11 @@ envs/<id>/
   through the host's seed channel (the `seed` fixture); only a manifest tool's call writes the store,
   and library code never calls `storelib.produce`. A tool reading the store without a `record`
   argument declares `reads: ["db"]`. No tool calls another manifest tool: shared logic lives in `lib/`.
+  **Every store read and write goes through `storelib`, by record**, and the manifest declares it
+  (`writes`, `reads`, or a `record` argument); no `*_utils` package opens a store client itself, and no
+  tool finds stored data by a bare identifier (an ObsID, a source name) except through the catalog,
+  whose answer is records (`data_catalog`, `reads`). `storelib/tests/test_toolkit_store_access.py`
+  checks the declarations against the code.
 
 ---
 
@@ -295,3 +308,10 @@ envs/<id>/
 - 2026-11-10 — §7 (auto_research rulings): test inputs only through the seed channel; only a manifest
   tool writes the store, library code never calls `storelib.produce`; manifest `reads`; no tool calls
   another manifest tool.
+- 2026-11-28 — §5 (auto_research value boxes, row 2): every manifest entry declares `returns` (roles of
+  returned keys and text outputs, or `"navigation"`); a code value that shapes a result is a declared
+  default equal to the signature's. `xspec_utils`: the fit, status and plot tools take `load_data`'s
+  result and check its session mark; `group_pha` takes a store record.
+- 2026-11-28 — §7: store access formalised (every read and write through `storelib` by record,
+  declared in the manifest; no store client in a `*_utils` package; checked by
+  `storelib/tests/test_toolkit_store_access.py`).

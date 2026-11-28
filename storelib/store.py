@@ -9,6 +9,7 @@ product carries. It reads no credentials file and no configuration.
 Reading (every read names a version):
 
 * :func:`resolve` — a record's object version: its size and recorded sha256 (HEAD by version id);
+* :func:`read_range` — the first bytes of a record's version (one ranged GET), for a header read;
 * :func:`stage_in` — local, checked copies of records; a record of a product's :data:`RECIPE_FILE`
   stages every object it lists, each at its listed version and checked against its listed sha256;
 * :func:`open_remote` — a version-pinned remote file (s3fs, ``version_aware``) for header reads.
@@ -309,6 +310,28 @@ def stage_in(records, folder, *, read_only: bool = True, s3=None) -> list[Path]:
                       size=known["size"], read_only=read_only)
             out.append(target)
     return out
+
+
+def read_range(record, length: int, *, s3=None) -> bytes:
+    """The first ``length`` bytes of ``record``'s version: one ranged GET naming its version id (S3
+    ``GetObject`` ``Range`` and ``VersionId``), for a header read that need not stage the object; fewer
+    when the object is shorter. Raises :class:`StoreError` when the store holds no such version."""
+    record = check_record(record)
+    if type(length) is not int or length < 1:
+        raise ValueError(f"read_range reads a positive whole number of bytes, not {length!r}")
+    s3 = s3 or client()
+    from botocore.exceptions import ClientError
+
+    try:
+        body = s3.get_object(Bucket=record["bucket"], Key=record["key"], VersionId=record["version_id"],
+                             Range=f"bytes=0-{length - 1}")["Body"]
+    except ClientError as exc:
+        raise StoreError(f"{record['bucket']}/{record['key']} version {record['version_id']}: "
+                         f"{_code(exc) or exc}") from exc
+    try:
+        return body.read()
+    finally:
+        body.close()
 
 
 def remote(record) -> tuple[str, dict]:

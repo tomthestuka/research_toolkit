@@ -17,7 +17,7 @@ import pytest
 from astropy.io import fits
 
 from xspec_utils.lib import xspec_help
-from xspec_utils.skills import session
+from xspec_utils.skills import TOOL_MANIFEST, session
 
 BOOT = Path(__file__).resolve().parents[2] / "envs" / "xspec" / "boot.py"
 
@@ -37,6 +37,17 @@ EDGES = [4.0, 10.0, 20.0, 50.0]
 
 def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+#: What the runtime reads as the call's protocol, never as a returned value.
+PROTOCOL = {"stdout", "stderr", "exit_code", "figures", "products"}
+
+
+def _covered(tool: str, result: dict) -> None:
+    """Every key ``tool`` returned has a role its manifest ``returns`` declares (a top-level pattern)."""
+    declared = {p.split("/")[1] for p in TOOL_MANIFEST[f"research_toolkit.xspec_utils.{tool}"]["returns"]
+                if p.startswith("/")}
+    assert set(result) - PROTOCOL <= declared, f"{tool} returns keys with no declared role"
 
 
 def _stored_spectra(seed, obs: str) -> dict:
@@ -83,7 +94,7 @@ def test_group_pha_groups_and_resolves_only_names_found_next_to_the_input(tmp_pa
     before = _sha(infile)
 
     outfile = out / "grouped.pha"
-    result = xspec_help.group_pha(str(infile), str(outfile), [2.0, 5.0, 9.0])
+    result = xspec_help.group_pha_file(str(infile), str(outfile), [2.0, 5.0, 9.0])
 
     assert result["exit_code"] == 0
     assert result["products"] == [{"path": str(outfile), "caption": result["products"][0]["caption"]}]
@@ -98,6 +109,40 @@ def test_group_pha_groups_and_resolves_only_names_found_next_to_the_input(tmp_pa
     assert header["RESPFILE"] == str(data / "resp.rmf")
     assert header["ANCRFILE"] == "none"
     assert header["BACKFILE"] == "missing_bk.pha"  # names no file next to the input: left as written
+
+
+def test_group_pha_refuses_a_record_that_names_no_product_before_reading_the_store(out):
+    one_file = {"store": "db", "bucket": "ixpe", "key": "pha/01002901/abcd1234/src.pha", "version_id": "v"}
+    with pytest.raises(ValueError, match="pass the record of a product"):
+        xspec_help.group_pha(one_file, "src.pha", str(out / "grouped.pha"), [2.0, 5.0, 9.0])
+    assert not any(out.iterdir())
+
+
+def test_group_pha_groups_a_file_of_a_stored_product(seed, store, tmp_path, out):
+    """The product is staged from the store and its member grouped; a response named relative to the member
+    is found next to it in the product."""
+    import base64
+
+    made = tmp_path / "made"
+    made.mkdir()
+    _synthetic_pha(made, RESPFILE="resp.rmf", ANCRFILE="none")
+    files = {f"spectra/{p.name}": base64.b64encode(p.read_bytes()).decode("ascii") for p in made.iterdir()}
+    record = seed(kind="pha", subject="9" + str(int(store["tag"], 16))[:7], bucket="ixpe", files=files)["record"]
+
+    staged = tmp_path / "staged"
+    result = xspec_help.group_pha(record, "spectra/src.pha", str(out / "grouped.pha"), [2.0, 5.0, 9.0],
+                                  staged=str(staged))
+    assert [p["path"] for p in result["products"]] == [str(out / "grouped.pha")]
+    with fits.open(out / "grouped.pha") as hdul:
+        assert hdul["SPECTRUM"].data["GROUPING"].tolist() == [0, 1, -1, -1, 1, -1, -1, -1, 0, 0]
+        respfile = Path(hdul["SPECTRUM"].header["RESPFILE"])
+    assert respfile.name == "resp.rmf" and respfile.is_relative_to(staged) and respfile.is_file()
+    (respfile.parent / "planted.pha").write_bytes((made / "src.pha").read_bytes())
+    for member in ("spectra/missing.pha", "../recipe.json", "/etc/passwd", "recipe.json", "spectra/planted.pha",
+                   "spectra"):
+        with pytest.raises(ValueError, match="is no file of the product") as excinfo:
+            xspec_help.group_pha(record, member, str(out / "again.pha"), [2.0, 5.0, 9.0], staged=str(staged))
+        assert "spectra/src.pha" in str(excinfo.value)
 
 
 # A response path ixpeobssim wrote into the data set's PHA files from a pip --user install since removed.
@@ -137,7 +182,7 @@ def test_a_response_under_a_removed_ixpeobssim_is_read_from_the_installed_one(tm
     infile = tmp_path / "src.pha"
     fits.HDUList([fits.PrimaryHDU(), spectrum]).writeto(infile)
 
-    result = xspec_help.group_pha(str(infile), str(out / "grouped.pha"), [2.0, 4.0, 8.0])
+    result = xspec_help.group_pha_file(str(infile), str(out / "grouped.pha"), [2.0, 4.0, 8.0])
     assert fits.getheader(out / "grouped.pha", "SPECTRUM")["RESPFILE"] == str(installed)
     assert "src.pha RESPFILE: ixpe/gpd/cpf/rmf/ixpe_d1_obssim_alpha075_v012.rmf" in result["stdout"]
     assert ixpeobssim.IXPEOBSSIM_CALDB in result["stdout"]
@@ -168,7 +213,124 @@ def nustar_session(xspec_session):
     spectrum.response = str(SPECTRUM.with_name("nu30702017002A01_sr.rmf"))
     spectrum.response.arf = str(SPECTRUM.with_name("nu30702017002A01_sr.arf"))
     spectrum.ignore("**-4.0 50.0-**")
-    return {"NuSTAR": {"30702017002": {"FPMA": [1]}}}
+    return {"NuSTAR": {"30702017002": {"FPMA": [1]}}, "mark": xspec_help.session_mark()}
+
+
+@pytest.fixture
+def fake_session(xspec_session, tmp_path):
+    """One faked spectrum (XSPEC's dummy response, ``fakeit``) of ``tbabs*powerlaw`` with ``nH`` frozen, at an
+    absolute path, and its indices as load_data returns them (the mark of the session)."""
+    from xspec import AllData, AllModels, FakeitSettings, Model
+
+    AllData.clear()
+    AllModels.clear()
+    AllData.dummyrsp(1.0, 10.0, 50)
+    model = Model("tbabs*powerlaw")
+    AllData.fakeit(1, FakeitSettings(fileName=str(tmp_path / "fake.pha"), exposure="100000"), applyStats=True)
+    model.TBabs.nH.frozen = True
+    yield {"FAKE": {"0": {"det": [1]}}, "mark": xspec_help.session_mark()}
+    AllData.clear()
+    AllModels.clear()
+
+
+def test_a_session_tool_runs_only_on_the_data_its_indices_name(fake_session):
+    """The mark load_data returns is checked against the session: indices without it, or with the mark of
+    other data, are refused before anything runs."""
+    from xspec import AllData
+
+    xspec_help.check_mark(fake_session)
+    for indices in ({}, {"NuSTAR": {}}, None, {"mark": ""}):
+        with pytest.raises(ValueError, match="pass the indices load_data returned"):
+            xspec_help.check_mark(indices)
+    AllData(1).ignore("1-10")  # other noticed channels: other data than the indices name
+    for call in (lambda: session.xspec_status(fake_session), lambda: session.run_fit(fake_session, n_iterations=5)):
+        with pytest.raises(ValueError, match="no longer holds the data"):
+            call()
+
+
+def test_the_mark_names_the_data_the_session_holds(fake_session, tmp_path):
+    from xspec import AllData, AllModels, Fit
+
+    mark = fake_session["mark"]
+    Fit.perform()
+    assert xspec_help.session_mark() == mark  # a fit changes the model, never the data
+    AllData(1).ignore("1-10")
+    assert xspec_help.session_mark() != mark
+    path = tmp_path / "fake.pha"
+    with fits.open(path) as hdul:  # the same file, other bytes
+        hdul.writeto(tmp_path / "other.pha")
+    with fits.open(tmp_path / "other.pha", mode="update") as hdul:
+        hdul["SPECTRUM"].data["COUNTS"][0] += 1
+    AllData.clear()
+    AllModels.clear()
+    AllData(f"1:1 {path}")
+    reloaded = xspec_help.session_mark()
+    AllData.clear()
+    AllData(f"1:1 {tmp_path / 'other.pha'}")
+    assert xspec_help.session_mark() != reloaded
+    AllData.clear()
+    assert xspec_help.session_mark() not in (mark, reloaded)
+
+
+def test_run_fit_and_xspec_status_return_the_free_parameters_and_the_counts(fake_session):
+    fit = session.run_fit(fake_session, n_iterations=20)
+    _covered("run_fit", fit)
+    # nH is frozen: only the power law's two parameters are free, each with its sigma.
+    assert set(fit["free"]["model"]["1"]) == {"powerlaw.PhoIndex", "powerlaw.norm"} and fit["free"]["response"] == {}
+    assert all(set(v) == {"value", "sigma"} and v["sigma"] > 0 for v in fit["free"]["model"]["1"].values())
+    assert fit["free"] == xspec_help.free_parameters()
+    for name, value in fit["free"]["model"]["1"].items():
+        assert f"data group 1 {name} = {value['value']} +/- {value['sigma']}" in fit["stdout"]
+    status = session.xspec_status(fake_session)
+    _covered("xspec_status", status)
+    assert (status["n_spectra"], status["n_groups"]) == (1, 1) and status["fit_stat"] == fit["fit_stat"]
+
+
+def test_a_linked_parameter_is_not_free(fake_session, tmp_path):
+    from xspec import AllData, AllModels, Model
+
+    AllData.clear()
+    AllModels.clear()
+    AllData(f"1:1 {tmp_path / 'fake.pha'} 2:2 {tmp_path / 'fake.pha'}")  # two data groups
+    AllData.dummyrsp(1.0, 10.0, 50)
+    Model("tbabs*powerlaw")  # the second group's parameters linked to the first's
+    second = AllModels(2)
+    assert second.powerlaw.PhoIndex.link
+    assert "2" not in xspec_help.free_parameters()["model"]
+    second.powerlaw.norm.link = ""
+    assert set(xspec_help.free_parameters()["model"]["2"]) == {"powerlaw.norm"}
+
+
+def test_a_start_that_leaves_out_a_parameter_is_refused_before_the_fit(fake_session):
+    start = {group: dict(names) for group, names in xspec_help.TBFEO_HSS_START.items()}
+    del start["group1"]["TBfeo.nH"]
+    del start["other_groups"]
+    with pytest.raises(ValueError, match=r"missing group1: TBfeo.nH; other_groups: constant.factor, plabs.index"):
+        xspec_help.fit_tbfeo_plabs_polconst_diskbb_polconst_relxillCp(fake_session, start=start)
+
+
+class _Recorder:
+    """A stand-in for a PyXspec model (the model library lies outside the code under test): it records
+    each attribute set as ``(path, value)``."""
+
+    def __init__(self, ops, path=""):
+        object.__setattr__(self, "_ops", ops)
+        object.__setattr__(self, "_path", path)
+
+    def __getattr__(self, name):
+        return _Recorder(self._ops, f"{self._path}.{name}".lstrip("."))
+
+    def __setattr__(self, name, value):
+        self._ops.append((f"{self._path}.{name}", value))
+
+
+def test_set_start_sets_each_value_before_its_flag_and_unlinks_first():
+    ops = []
+    xspec_help.set_start(_Recorder(ops), {"a.x": {"values": 1.5, "frozen": True},
+                                          "b.y": {"values": [1, 0.1, 0, 0, 2, 3], "frozen": False}, "c.z": {}},
+                         unlink=True)
+    assert ops == [("a.x.link", ""), ("a.x", 1.5), ("a.x.frozen", True),
+                   ("b.y.link", ""), ("b.y.values", [1, 0.1, 0, 0, 2, 3]), ("b.y.frozen", False), ("c.z.link", "")]
 
 
 @pytest.mark.slow
@@ -177,7 +339,7 @@ def test_a_grouped_nustar_copy_loads_from_another_folder(xspec_session, out, tmp
     from xspec import AllData, AllModels
 
     outfile = out / "grouped.pha"
-    xspec_help.group_pha(str(SPECTRUM), str(outfile), EDGES)
+    xspec_help.group_pha_file(str(SPECTRUM), str(outfile), EDGES)
     with fits.open(SPECTRUM) as hdul:
         original = hdul["SPECTRUM"].header
     AllData.clear()
@@ -197,8 +359,10 @@ def test_run_fit_and_plot_fit_return_what_they_write(nustar_session, out):
 
     Model("tbabs*powerlaw")
     log = out / "run_fit.log"
-    fit = session.run_fit(n_iterations=20, log_path=str(log))
+    fit = session.run_fit(nustar_session, n_iterations=20, log_path=str(log))
     assert fit["exit_code"] == 0
+    _covered("run_fit", fit)
+    assert set(fit["free"]["model"]["1"]) == {"TBabs.nH", "powerlaw.PhoIndex", "powerlaw.norm"}
     assert [p["path"] for p in fit["products"]] == [str(log)]
     assert log.stat().st_size > 0
     assert str(fit["fit_stat"]) in fit["stdout"] and str(fit["stat_per_dof"]) in fit["stdout"]
@@ -213,8 +377,23 @@ def test_run_fit_and_plot_fit_return_what_they_write(nustar_session, out):
 
 @pytest.mark.slow
 @pytest.mark.data("cygx1_nustar")
-def test_fit_tbfeo_hss_returns_its_log(nustar_session, out):
+def test_a_changed_noticed_range_leaves_earlier_indices_refused(nustar_session, out):
+    from xspec import AllData, Model
+
+    Model("tbabs*powerlaw")
+    AllData(1).ignore("**-5.0")  # the noticed channels changed: other data than the indices name
+    with pytest.raises(ValueError, match="call load_data again"):
+        session.run_fit(nustar_session, n_iterations=5)
+    with pytest.raises(ValueError, match="call load_data again"):
+        session.plot_fit(nustar_session, save_path=str(out / "fit.png"))
+    assert not any(out.iterdir())
+
+
+@pytest.mark.slow
+@pytest.mark.data("cygx1_nustar")
+def test_fit_tbfeo_hss_returns_its_log(nustar_session, out, capfd):
     log = out / "fit_tbfeo_hss.log"
+    capfd.readouterr()
     result = xspec_help.fit_tbfeo_plabs_polconst_diskbb_polconst_relxillCp(
         nustar_session, log_path=str(log))
     assert result["exit_code"] == 0
@@ -222,6 +401,17 @@ def test_fit_tbfeo_hss_returns_its_log(nustar_session, out):
     assert str(SPECTRUM) in log.read_text()  # the audit block heads the log
     assert str(result["fit_stat"]) in result["stdout"]
     assert sorted(p.name for p in out.iterdir()) == ["fit_tbfeo_hss.log"]
+    # The start the manifest declares is the one set: TBfeo.nH frozen at 0.40, so it is not free.
+    from xspec import AllModels
+
+    assert AllModels(1).TBfeo.nH.values[0] == pytest.approx(0.40) and AllModels(1).TBfeo.nH.frozen
+    _covered("fit_tbfeo_hss", result)
+    assert result["free"] == xspec_help.free_parameters() and "TBfeo.nH" not in result["free"]["model"]["1"]
+    assert "polconst.psi" in result["free"]["model"]["1"]
+    # The model and fit summary went to the log only: the console (the call's $stdout, declared
+    # measured) holds no parameter table with the start's frozen values.
+    console = capfd.readouterr().out
+    assert "frozen" in log.read_text() and "frozen" not in console
 
 
 @pytest.mark.slow
@@ -240,7 +430,7 @@ def test_plot_iqu_returns_one_figure_per_du(xspec_session, seed, out, tmp_path, 
     assert AllData(1).response.rmf.startswith(ixpeobssim.IXPEOBSSIM_CALDB)
     assert capsys.readouterr().out.count("Response: ") == 18
     Model("polconst*powerlaw")
-    session.run_fit(n_iterations=10)
+    session.run_fit(indices, n_iterations=10)
     result = session.plot_iqu(indices, save_path_prefix=str(out / "iqu.png"))
     assert result["exit_code"] == 0
     paths = [out / f"iqu_DU{n}.png" for n in (1, 2, 3)]
@@ -263,6 +453,8 @@ def test_load_data_reads_ixpe_responses_from_the_installed_ixpeobssim(xspec_sess
     printed = capsys.readouterr().out
 
     assert AllData.nSpectra == 9
+    assert set(indices) == {"IXPE", "mark"} and indices["mark"] == xspec_help.session_mark()
+    _covered("load_data", indices)
     caldb = ixpeobssim.IXPEOBSSIM_CALDB
     for du in ("DU1", "DU2", "DU3"):
         for index in indices["IXPE"][obs][du]:

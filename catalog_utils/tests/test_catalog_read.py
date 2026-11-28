@@ -84,3 +84,10 @@ def test_a_product_of_another_kind_is_listed_beside_the_download(seed, obsid):
     _product(seed, "pha", obsid, {"spec.pha": b"spectrum"})
     lines = [line for line in data_catalog(subject=obsid).splitlines() if line.startswith("- ")]
     assert [line.split(" [")[0] for line in lines] == [f"- {obsid} pha", f"- {obsid} (Cyg X-1) raw"]
+
+
+def test_the_listing_is_declared_navigation():
+    """The listing is where to look (records to pass on), never a value a report rests on."""
+    from catalog_utils.skills import TOOL_MANIFEST
+
+    assert TOOL_MANIFEST["research_toolkit.catalog_utils.data_catalog"]["returns"] == "navigation"

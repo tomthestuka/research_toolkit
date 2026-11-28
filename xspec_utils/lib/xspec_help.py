@@ -77,9 +77,9 @@ def load_data(
     ixpe: dict | list | None = None,
     nicer: dict | list | None = None,
     nustar: dict | list | None = None,
-    ixpe_erange: tuple[float, float] = (2.0, 8.0),
-    nicer_erange: tuple[float, float] = (1.0, 10.0),
-    nustar_erange: tuple[float, float] = (4.0, 50.0),
+    ixpe_erange: list[float] = [2.0, 8.0],
+    nicer_erange: list[float] = [1.0, 10.0],
+    nustar_erange: list[float] = [4.0, 50.0],
     nustar_use_bkg: bool = False,
     clear_existing: bool = True,
     chatter: bool = False,
@@ -126,18 +126,22 @@ def load_data(
         The record(s) of the product(s) holding each NuSTAR ObsID's grouped
         spectra, backgrounds, RMFs and ARFs (``products/``), in *epoch* order.
         Required when ``'NuSTAR'`` is in *epoch*.
-    ixpe_erange : tuple[float, float]
-        (lo, hi) energy range in keV to *notice* for IXPE (default 2–8 keV).
-    nicer_erange : tuple[float, float]
-        (lo, hi) energy range in keV to *notice* for NICER (default 1–10 keV).
-    nustar_erange : tuple[float, float]
-        (lo, hi) energy range in keV to *notice* for NuSTAR (default 4–50 keV).
+    ixpe_erange : list[float]
+        [lo, hi] energy range in keV to *notice* for IXPE (default 2–8 keV).
+    nicer_erange : list[float]
+        [lo, hi] energy range in keV to *notice* for NICER (default 1–10 keV).
+    nustar_erange : list[float]
+        [lo, hi] energy range in keV to *notice* for NuSTAR (default 4–50 keV).
+        The three defaults equal the manifest's declared defaults (a test reads both), so a call
+        that leaves a range out records the range it ran with.
     nustar_use_bkg : bool
         If True, load the NuSTAR background spectrum.  Disabled by default
         because clean background regions are often unavailable for Cyg X-1.
     clear_existing : bool
         If True (default), call ``AllData.clear()`` and ``AllModels.clear()``
-        before loading new spectra.
+        before loading new spectra.  If False, the spectra are added after
+        those the session holds (new data groups and indices), so the first
+        instrument loaded is data group 1 only on a cleared session.
     chatter : bool
         If True, print file paths and per-instrument loading summaries.
     staged : str or None
@@ -171,7 +175,10 @@ def load_data(
             }
 
         IXPE per-DU lists are ordered ``[I, Q, U]``.  NuSTAR FPM labels
-        follow alphabetical (sorted) filename order.
+        follow alphabetical (sorted) filename order.  One more key, ``'mark'``,
+        holds :func:`session_mark` of the session as this call left it: the fit,
+        status and plot tools take this dict and run only while the session
+        still holds that data (:func:`check_mark`).
     """
     import red_ixpe as _red_ixpe
     import NICER as _NICER
@@ -187,8 +194,10 @@ def load_data(
 
     result = {}
     resolved = []   # responses read from the installed ixpeobssim, printed at the end
-    spec_index = 1  # running 1-based XSPEC spectrum counter
-    grp = 1         # running data-group counter; incremented after each instrument block
+    # Running 1-based XSPEC spectrum and data-group counters, after what the session already holds
+    # (nothing once cleared), so a load with clear_existing=False adds to it.
+    spec_index = AllData.nSpectra + 1
+    grp = AllData.nGroups + 1
 
     for inst in epoch:
 
@@ -303,7 +312,92 @@ def load_data(
 
     if resolved:
         print(responses_used(resolved))
+    result['mark'] = session_mark()
     return result
+
+
+def session_mark() -> str:
+    """A hash of the data the XSPEC session holds: for each loaded spectrum, in index order, its
+    data group, noticed channels, and the bytes of its spectrum, background, RMF and ARF files (a
+    file name that reads no file is hashed as its name). :func:`load_data` returns it as ``'mark'``;
+    :func:`check_mark` compares it with the session's."""
+    import hashlib
+    import json
+
+    def digest(name):
+        name = str(name or '').strip()
+        if name and os.path.isfile(name):
+            h = hashlib.sha256()
+            with open(name, 'rb') as fh:
+                while chunk := fh.read(1 << 20):
+                    h.update(chunk)
+            return h.hexdigest()
+        return 'name:' + name
+
+    def named(read):
+        try:
+            return read()
+        except Exception:  # no background or response assigned (as audit_paths reads them)
+            return None
+
+    rows = []
+    for i in range(1, AllData.nSpectra + 1):
+        s = AllData(i)
+        files = [s.fileName, named(lambda: s.background.fileName), named(lambda: s.response.rmf),
+                 named(lambda: s.response.arf)]
+        rows.append([i, s.dataGroup, list(s.noticed), [digest(f) for f in files]])
+    return hashlib.sha256(json.dumps(rows).encode('utf-8')).hexdigest()
+
+
+def check_mark(indices) -> None:
+    """Raise :class:`ValueError` unless *indices* is a :func:`load_data` result whose ``'mark'``
+    equals the session's :func:`session_mark`: the data it names is the data XSPEC holds now."""
+    mark = indices.get('mark') if isinstance(indices, dict) else None
+    if not isinstance(mark, str) or not mark:
+        raise ValueError('pass the indices load_data returned, unchanged: they hold the mark of the data '
+                         'it loaded')
+    if mark != session_mark():
+        raise ValueError('the XSPEC session no longer holds the data these indices name (a later load_data '
+                         'or a cleared session changed it); call load_data again and pass its result')
+
+
+def _fitted(p) -> dict:
+    """A parameter's best-fit ``value`` and ``sigma`` (XSPEC's estimate from the last fit)."""
+    return {'value': p.values[0], 'sigma': p.sigma}
+
+
+def free_parameters() -> dict:
+    """Every free parameter of the session at its best fit, ``{"model": {data group: {
+    "<component>.<parameter>": {"value", "sigma"}}}, "response": {spectrum: {"gain.<parameter>":
+    {"value", "sigma"}}}}`` (groups and spectra as text): the model's parameters and each spectrum's
+    gain parameters while its gain is on (``Response.gain.isOn``); a parameter is free when it is
+    neither frozen nor linked."""
+    free = {'model': {}, 'response': {}}
+    for dg in range(1, AllData.nGroups + 1):
+        m = AllModels(dg)
+        for comp in m.componentNames:
+            component = getattr(m, comp)
+            for name in component.parameterNames:
+                p = getattr(component, name)
+                if not p.frozen and not p.link:
+                    free['model'].setdefault(str(dg), {})[f'{comp}.{name}'] = _fitted(p)
+    for i in range(1, AllData.nSpectra + 1):
+        gain = AllData(i).response.gain
+        if gain.isOn:
+            for name in gain.parameterNames:
+                p = getattr(gain, name)
+                if not p.frozen and not p.link:
+                    free['response'].setdefault(str(i), {})[f'gain.{name}'] = _fitted(p)
+    return free
+
+
+def free_lines(free: dict) -> str:
+    """*free* (:func:`free_parameters`) as text, one ``<data group or spectrum> <name> = <value> +/-
+    <sigma>`` line each."""
+    return '\n'.join(['Free parameters at the best fit:'] + [
+        f'  {where} {n} {name} = {fit["value"]} +/- {fit["sigma"]}'
+        for part, where in (('model', 'data group'), ('response', 'spectrum'))
+        for n, values in free[part].items() for name, fit in values.items()])
 
 
 def _staged_folders(inst: str, obs_list: list, records, staged: str, *, read_only: bool) -> list:
@@ -552,7 +646,40 @@ def inspect_fit(
     return fig, axes
 
 
-def group_pha(infile, outfile, e_edges):
+def group_pha(pha, member, outfile, e_edges, staged=None):
+    """Write a grouped copy of the PHA file *member* of the store product *pha*.
+
+    *pha* is a product's record (``{store, bucket, key, version_id}``, its key
+    ending in ``recipe.json``) as the data catalog lists it; the product is
+    staged below *staged* (default ``group_pha_staged/`` in the working folder,
+    apart from :func:`load_data`'s ``staged/``, whose NICER and NuSTAR copies
+    it edits; the store's ``storelib.stage_in``, every file checked against
+    its recorded hash, read-only) and *member*, the file's path inside the product (e.g.
+    ``event_l2/<name>_src_pha1q.fits``, one of the files its ``recipe.json``
+    lists), is grouped by :func:`group_pha_file`, so a response or background
+    file next to it in the product is found.
+    Returns what :func:`group_pha_file` returns.
+    """
+    import storelib
+
+    record = storelib.check_record(pha)
+    if not storelib.is_product(record):
+        raise ValueError(f"pha: pass the record of a product (its key ends in recipe.json), not {record['key']}")
+    import json
+    import posixpath
+
+    folder = storelib.stage_in(record, staged or os.path.join(os.getcwd(), 'group_pha_staged'))[0]
+    # The product's own files, as its recipe.json lists them (stage_in checked each against it): a file
+    # lying in the staged folder that the product does not list is no member.
+    listing = json.loads((folder / 'recipe.json').read_text(encoding='utf-8'))['objects']
+    prefix = posixpath.dirname(record['key']) + '/'
+    names = sorted(o['key'][len(prefix):] for o in listing if o['key'].startswith(prefix))
+    if member not in names:
+        raise ValueError(f"member: {member!r} is no file of the product {record['key']}; its files: {names}")
+    return group_pha_file(str(folder / member), outfile, e_edges)
+
+
+def group_pha_file(infile, outfile, e_edges):
     """Write a grouped copy of a PHA file with custom energy bin edges.
 
     Reads the RMF path from the PHA RESPFILE header, maps e_edges to
@@ -579,7 +706,7 @@ def group_pha(infile, outfile, e_edges):
     >>> e_bins = [2., 3., 4., 5., 6., 8.]
     >>> q_src = red_ixpe.get_pha_q(f_src)
     >>> q_grp = q_src.replace('.fits', '_grp.fits')
-    >>> xspec_help.group_pha(q_src, q_grp, e_bins)
+    >>> xspec_help.group_pha_file(q_src, q_grp, e_bins)
     >>> AllData(f'{grp}:{idx} {q_grp}')
 
     Returns
@@ -931,51 +1058,130 @@ def fit_tbabs_bknpower_polconst_diskbb_polconst_relxillCp(
             f.write(xspec_content)
 
 
+#: The start of :func:`fit_tbfeo_plabs_polconst_diskbb_polconst_relxillCp` (initial values and frozen
+#: flags, matching Fit 5 in thermal_emission.ipynb); the manifest declares the same object as the
+#: default of the tool's ``start`` argument (a test reads both).
+TBFEO_HSS_START = {
+    'group1': {
+        'plabs.coef': {'values': 1.0, 'frozen': True},
+        'polconst.psi': {'values': 63.0, 'frozen': False},
+        'polconst_6.psi': {'values': -27.0, 'frozen': True},
+        'polconst_6.A': {'values': 0.03},
+        'TBfeo.nH': {'values': 0.40, 'frozen': True},
+        'diskbb.Tin': {'values': 0.43},
+        'diskbb.norm': {'values': 1.3e5},
+        'relxillCp.Incl': {'values': 37, 'frozen': True},
+        'relxillCp.a': {'values': 0.998, 'frozen': True},
+        'relxillCp.Rin': {'values': [-2.5, 0.05, -6.0, -6.0, -1.0, -1.0], 'frozen': False},
+        'relxillCp.Index1': {'values': [3.0, 0.1, 3.0, 3.0, 5.0, 9.0], 'frozen': True},
+        'relxillCp.gamma': {'values': 2.05, 'frozen': False},
+        'relxillCp.logxi': {'values': 3.0},
+        'relxillCp.logN': {'values': 15.0, 'frozen': True},
+        'relxillCp.Afe': {'values': 7.0, 'frozen': True},
+        'relxillCp.kTe': {'values': 100.0, 'frozen': True},
+        'relxillCp.refl_frac': {'values': 1.0},
+    },
+    'reference_group': {
+        'constant.factor': {'values': 1.0, 'frozen': True},
+        'plabs.index': {'frozen': True},
+    },
+    'other_groups': {
+        'constant.factor': {'frozen': False},
+        'plabs.index': {'values': [0.0, 0.1, -3.0, -3.0, 3.0, 3.0], 'frozen': False},
+    },
+}
+
+
+def set_start(model, start: dict, *, unlink: bool = False) -> None:
+    """Set *model*'s parameters as *start* names them: ``{"<component>.<parameter>": {"values": v,
+    "frozen": f}}``, either key optional; ``v`` a number (the value) or XSPEC's list ``[value, delta,
+    min, bot, top, max]``. With *unlink*, each named parameter's link is removed first."""
+    for name, entry in start.items():
+        comp_name, par_name = name.split('.', 1)
+        comp = getattr(model, comp_name)
+        if unlink:
+            getattr(comp, par_name).link = ""
+        if 'values' in entry:
+            if isinstance(entry['values'], (list, tuple)):
+                getattr(comp, par_name).values = list(entry['values'])
+            else:
+                setattr(comp, par_name, entry['values'])
+        if 'frozen' in entry:
+            getattr(comp, par_name).frozen = entry['frozen']
+
+
 def fit_tbfeo_plabs_polconst_diskbb_polconst_relxillCp(
     indices: dict,
     spec_pref: list[str] = ['NuSTAR', 'NICER', 'IXPE'],
     audit_data: bool = True,
     log_path: str | None = None,
     chatter_level: int = 10,
+    start: dict = TBFEO_HSS_START,
+    n_iterations: int = 10,
 ) -> dict:
     """Define and fit the model ``constant * tbfeo * plabs * (polconst*diskbb + polconst*relxillCp)``.
 
-    Sets up the model, assigns initial parameter values, performs the fit, and
-    optionally logs the verbose model/fit summary to a file.  The reference
-    instrument selected via *spec_pref* has both its cross-calibration
-    ``constant.factor`` **and** its ``plabs.index`` frozen; all other data
-    groups have both freed.  ``plabs.coef`` is frozen at 1.0 on DG 1 (the
-    default-link master).
+    Sets up the model, assigns the parameters' start (*start*), performs the fit,
+    and optionally logs the verbose model/fit summary to a file.  The reference
+    data group selected via *spec_pref* gets ``start['reference_group']``
+    (by default its cross-calibration ``constant.factor`` frozen at 1 and its
+    ``plabs.index`` frozen); every other data group gets
+    ``start['other_groups']``, each named parameter unlinked first (by default
+    both freed); then data group 1's model gets ``start['group1']`` (by default
+    ``plabs.coef`` frozen at 1.0 on the default-link master and the initial
+    values of Fit 5 in thermal_emission.ipynb).
 
     Parameters
     ----------
     indices : dict
         Return value of :func:`load_data`.  Used to look up data-group
-        numbers for each instrument.
+        numbers for each instrument; the fit runs only while the session holds
+        the data it names (:func:`check_mark`).
     spec_pref : list[str]
         Instrument preference list for the reference data group.  The first
-        instrument in this list that appears in *indices* is selected; its
-        ``constant.factor`` is frozen to 1 and its ``plabs.index`` is frozen
-        at the model default.  For example, ``['NuSTAR', 'NICER', 'IXPE']``
-        tries NuSTAR first; if absent, NICER; if absent, IXPE.
+        instrument in this list that appears in *indices* is selected.  For
+        example, ``['NuSTAR', 'NICER', 'IXPE']`` tries NuSTAR first; if absent,
+        NICER; if absent, IXPE.
     audit_data : bool
         If True (default), print the loaded file paths and count rates for
         each spectrum at the beginning of the log file.
     log_path : str or None
         If given, the verbose ``AllModels.show`` / ``Fit.show`` output (at
-        ``chatter_level``) is written to this file via ``Xset.openLog``.
-        If None, the output is printed to the notebook.
+        ``chatter_level``, the log's chatter ``Xset.logChatter``) is written to
+        this file via ``Xset.openLog``, and the console stays at its chatter.
+        If None, the output is printed to the notebook (console chatter
+        ``chatter_level``, restored to 5 afterwards).
     chatter_level : int
-        XSPEC chatter level used for the logged model/fit summary
-        (default 10).  Restored to 5 afterwards.
+        XSPEC chatter level used for the model/fit summary (default 10).
+    start : dict
+        ``{'group1', 'reference_group', 'other_groups'}``, each as
+        :func:`set_start` takes it; default :data:`TBFEO_HSS_START`, which the
+        manifest declares as the tool's default.  Each group must name at
+        least the parameters the default names (a start that leaves one out
+        would fit from XSPEC's own default): otherwise ``ValueError``.
+    n_iterations : int
+        ``Fit.nIterations`` for the fit (default 10, XSPEC's own), set before
+        it, so the result does not depend on an earlier call's setting.
 
     Returns
     -------
     dict
-        ``{'fit_stat', 'dof', 'stdout', 'exit_code'}``, plus
+        ``{'fit_stat', 'dof', 'free', 'stdout', 'exit_code'}`` (``free`` from
+        :func:`free_parameters`, also printed in ``stdout``), plus
         ``'products': [{'path', 'caption'}]`` naming the log when *log_path*
         is given, for a caller that receipts what a tool writes.
     """
+    check_mark(indices)
+    missing = []
+    for group, names in TBFEO_HSS_START.items():
+        given = start.get(group) if isinstance(start, dict) else None
+        lacking = sorted(set(names) - set(given if isinstance(given, dict) else ()))
+        if lacking:
+            missing.append(f'{group}: {", ".join(lacking)}')
+    if missing:
+        raise ValueError('start names every parameter the default start names, in each of group1, '
+                         'reference_group and other_groups; missing ' + '; '.join(missing) +
+                         '. Pass the default start with your change')
     if audit_data:
         if log_path is not None:
             _audit_buf = io.StringIO()
@@ -998,66 +1204,40 @@ def fit_tbfeo_plabs_polconst_diskbb_polconst_relxillCp(
 
     # Per-DG cross-calibration constant and plabs.index controls
     for dg in range(1, AllData.nGroups + 1):
-        m = AllModels(dg)
         if dg == ref_grp:
-            m.constant.factor = 1.0
-            m.constant.factor.frozen = True
-            m.plabs.index.frozen = True
+            set_start(AllModels(dg), start['reference_group'])
         else:
-            m.constant.factor.link = ""
-            m.constant.factor.frozen = False
-            m.plabs.index.link = ""
-            m.plabs.index.values = [0.0, 0.1, -3.0, -3.0, 3.0, 3.0]
-            m.plabs.index.frozen = False
+            set_start(AllModels(dg), start['other_groups'], unlink=True)
 
-    # plabs.coef: leave the default DG-1 link in place; freeze the master at 1.0
-    AllModels(1).plabs.coef = 1.0
-    AllModels(1).plabs.coef.frozen = True
-
-    # Initial parameter values (match Fit 5 in thermal_emission.ipynb)
-    m1.polconst.psi          = 63.0
-    m1.polconst.psi.frozen   = False
-    m1.polconst_6.psi        = -27.0
-    m1.polconst_6.psi.frozen = True
-    m1.polconst_6.A          = 0.03
-    m1.TBfeo.nH              = 0.40
-    m1.TBfeo.nH.frozen       = True
-    m1.diskbb.Tin            = 0.43
-    m1.diskbb.norm           = 1.3e5
-    m1.relxillCp.Incl        = 37
-    m1.relxillCp.Incl.frozen = True
-    m1.relxillCp.a           = 0.998
-    m1.relxillCp.a.frozen    = True
-    m1.relxillCp.Rin.values    = [-2.5, 0.05, -6.0, -6.0, -1.0, -1.0]
-    m1.relxillCp.Rin.frozen    = False
-    m1.relxillCp.Index1.values = [3.0, 0.1, 3.0, 3.0, 5.0, 9.0]
-    m1.relxillCp.Index1.frozen = True
-    m1.relxillCp.gamma         = 2.05
-    m1.relxillCp.gamma.frozen  = False
-    m1.relxillCp.logxi         = 3.0
-    m1.relxillCp.logN          = 15.0
-    m1.relxillCp.logN.frozen   = True
-    m1.relxillCp.Afe           = 7.0
-    m1.relxillCp.Afe.frozen    = True
-    m1.relxillCp.kTe           = 100.0
-    m1.relxillCp.kTe.frozen    = True
-    m1.relxillCp.refl_frac     = 1.0
+    # Data group 1's model: plabs.coef on the default-link master, then the initial values
+    set_start(m1, start['group1'])
 
     AllModels.show()
+    Fit.nIterations = n_iterations
     Fit.perform()
     stat, dof = Fit.statistic, Fit.dof
+    free = free_parameters()
     print(f"Fit statistic: {stat}, dof: {dof}")
 
-    Xset.chatter = chatter_level
-    try:
-        if log_path is not None:
-            Xset.openLog(log_path)
-        AllModels.show()
-        Fit.show()
-    finally:
-        if log_path is not None:
+    # The summary goes to the log at chatter_level and leaves the console at its chatter, so the
+    # call's printed text holds only what it returns (its $stdout is declared measured).
+    if log_path is not None:
+        log_chatter = Xset.logChatter
+        Xset.logChatter = chatter_level
+        Xset.openLog(log_path)
+        try:
+            AllModels.show()
+            Fit.show()
+        finally:
             Xset.closeLog()
-        Xset.chatter = 5
+            Xset.logChatter = log_chatter
+    else:
+        Xset.chatter = chatter_level
+        try:
+            AllModels.show()
+            Fit.show()
+        finally:
+            Xset.chatter = 5
 
     if audit_data and log_path is not None:
         with open(log_path, 'r') as f:
@@ -1067,13 +1247,14 @@ def fit_tbfeo_plabs_polconst_diskbb_polconst_relxillCp(
             f.write(xspec_content)
 
     result = {
-        'stdout': f'Fit statistic: {stat}, dof: {dof}',
+        'stdout': f'Fit statistic: {stat}, dof: {dof}\n{free_lines(free)}',
         'fit_stat': stat,
         'dof': dof,
+        'free': free,
         'exit_code': 0,
     }
     if log_path is not None:
-        result['stdout'] += f'; model and fit summary in {log_path}'
+        result['stdout'] += f'\nModel and fit summary in {log_path}'
         result['products'] = [{
             'path': str(log_path),
             'caption': ('Fit log of constant*tbfeo*plabs*(polconst*diskbb + '

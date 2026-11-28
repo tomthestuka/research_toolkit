@@ -134,6 +134,42 @@ def test_a_reader_stages_a_whole_product_and_one_object_read_only(store, tmp_pat
     assert again == [folder]
 
 
+def test_a_range_read_names_the_version_and_returns_the_first_bytes(store, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    out = _produce(store, _writer({"spec.pha": b"spectrum bytes"}))
+    one = {k: out["objects"][0][k] for k in contract.RECORD_KEYS}
+    assert storelib.read_range(one, 8) == b"spectrum"
+    assert storelib.read_range(one, 1000) == b"spectrum bytes"  # a shorter object: all of it
+    with pytest.raises(storelib.StoreError, match="version"):
+        storelib.read_range({**one, "version_id": "no-such-version"}, 8)
+
+
+def test_a_range_read_names_its_version_and_refuses_what_it_cannot_read():
+    """No store: the S3 client (outside this code) answers with what the read asked for."""
+    asked = []
+
+    class Body:
+        def read(self):
+            return b"head"
+
+        def close(self):
+            asked.append("closed")
+
+    class Client:
+        def get_object(self, **request):
+            asked.append(request)
+            return {"Body": Body()}
+
+    record = {"store": "db", "bucket": "ixpe", "key": "raw/1/a/x.fits", "version_id": "v1"}
+    assert storelib.read_range(record, 4, s3=Client()) == b"head"
+    assert asked == [{"Bucket": "ixpe", "Key": "raw/1/a/x.fits", "VersionId": "v1", "Range": "bytes=0-3"}, "closed"]
+    for length in (0, -1, True, 2.0):
+        with pytest.raises(ValueError, match="positive whole number"):
+            storelib.read_range(record, length, s3=Client())
+    with pytest.raises(ValueError, match="a record is"):
+        storelib.read_range({k: v for k, v in record.items() if k != "version_id"}, 4, s3=Client())
+
+
 def test_a_read_whose_bytes_differ_from_the_record_is_refused(store, tmp_path):
     s3 = storelib.client()
     key = f"test/s{store['tag']}/forged/x.dat"

@@ -4,6 +4,9 @@ Exposes TOOL_MANIFEST for ToolkitRegistry discovery. Pure-data module: no
 astroquery/science imports here, so the registry can load it in the orchestration
 environment. The astroquery-dependent code lives in lib/ (imported lazily, only
 when a download actually runs in the REPL subprocess).
+
+Each entry declares "returns": the role of every key it returns ("measured", {"role": "echo", "of":
+<argument>}, "constant") and of its printed text ("$stdout": "log" or "measured").
 """
 
 from __future__ import annotations
@@ -87,6 +90,21 @@ TOOL_MANIFEST = {
                 },
             },
             "required": ["obsid", "mission"],
+        },
+        "returns": {
+            "$stdout": "log",
+            "/obsid": {"role": "echo", "of": "obsid"},
+            "/mission": {"role": "echo", "of": "mission"},
+            "/record": "measured",
+            "/level2_evt": "measured",
+            "/*/bucket": {"role": "echo", "of": "mission"},
+            "/*/store": "constant",
+            "/downloaded": "measured",
+            "/locked": "measured",
+            "/archive": "measured",
+            "/files": "measured",
+            "/days_until_public": "measured",
+            "/note": "measured",
         },
     },
 }

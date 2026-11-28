@@ -154,9 +154,9 @@ def load_data(
     ixpe: dict | list | None = None,
     nicer: dict | list | None = None,
     nustar: dict | list | None = None,
-    ixpe_erange: tuple[float, float] = (2.0, 8.0),
-    nicer_erange: tuple[float, float] = (1.0, 10.0),
-    nustar_erange: tuple[float, float] = (4.0, 50.0),
+    ixpe_erange: list[float] = [2.0, 8.0],
+    nicer_erange: list[float] = [1.0, 10.0],
+    nustar_erange: list[float] = [4.0, 50.0],
     nustar_use_bkg: bool = False,
     clear_existing: bool = True,
     chatter: bool = False,
@@ -172,11 +172,11 @@ def load_data(
 | `ixpe` | record | `None` | The record (`{store, bucket, key, version_id}`, a product's `recipe.json`) of the product holding the IXPE ObsID's Stokes I/Q/U source and background PHA1 files found by `red_ixpe.spectra` anywhere in the product. Required when `'IXPE'` is in `epoch`. |
 | `nicer` | record(s) | `None` | One record per NICER ObsID, in the epoch's order: products holding `xti/event_cl/*sr.pha`, `*bg.pha`, `*mpu7.rmf`, `*mpu7.arf`. Required when `'NICER'` is in `epoch`. |
 | `nustar` | record(s) | `None` | One record per NuSTAR ObsID, in the epoch's order: products holding `products/*sr_grp.pha`, `*bk.pha`, `*rmf`, `*arf` (FPMA, FPMB). Required when `'NuSTAR'` is in `epoch`. |
-| `ixpe_erange` | `tuple[float, float]` | `(2.0, 8.0)` | Energy range in keV to *notice* for IXPE spectra. |
-| `nicer_erange` | `tuple[float, float]` | `(1.0, 10.0)` | Energy range in keV to *notice* for NICER spectra. |
-| `nustar_erange` | `tuple[float, float]` | `(4.0, 50.0)` | Energy range in keV to *notice* for NuSTAR spectra. |
+| `ixpe_erange` | `list[float]` | `[2.0, 8.0]` | Energy range `[lo, hi]` in keV to *notice* for IXPE spectra. |
+| `nicer_erange` | `list[float]` | `[1.0, 10.0]` | Energy range `[lo, hi]` in keV to *notice* for NICER spectra. |
+| `nustar_erange` | `list[float]` | `[4.0, 50.0]` | Energy range `[lo, hi]` in keV to *notice* for NuSTAR spectra. |
 | `nustar_use_bkg` | `bool` | `False` | Load NuSTAR background spectrum. Disabled by default because clean background regions are often unavailable for bright sources like Cyg X-1. |
-| `clear_existing` | `bool` | `True` | Call `AllData.clear()` and `AllModels.clear()` before loading. |
+| `clear_existing` | `bool` | `True` | Call `AllData.clear()` and `AllModels.clear()` before loading. With `False` the spectra are added after those the session holds (new indices and data groups), so the first instrument is data group 1 only on a cleared session. |
 | `chatter` | `bool` | `False` | Print file paths and per-instrument loading summaries. |
 | `staged` | `str \| None` | `None` | Where records are staged (`storelib.stage_in`, every file checked against its recorded sha256); default `staged/` in the working folder. |
 
@@ -194,7 +194,7 @@ For each IXPE DU the three spectra (Stokes I, Q, U) are loaded into consecutive 
 
 **Returns**
 
-A uniform nested dict keyed by `instrument → obsid → detector → list of XSPEC spectrum indices`. Only instruments present in `epoch` appear. Data groups are not returned explicitly; recover a spectrum's data group via `AllData(spec_idx).dataGroup`.
+A uniform nested dict keyed by `instrument → obsid → detector → list of XSPEC spectrum indices`. Only instruments present in `epoch` appear. Data groups are not returned explicitly; recover a spectrum's data group via `AllData(spec_idx).dataGroup`. One more key, `'mark'`, holds `session_mark()` as the call left the session (see below): pass the dict unchanged to the fit, status and plot functions, which run only while the session still holds that data.
 
 ```python
 # example: 2 NuSTAR obs (FPMA+FPMB each), 2 NICER obs, 1 IXPE obs
@@ -230,7 +230,55 @@ Per-detector lists are always ordered by spectrum index; IXPE DU lists are order
 
 The NICER `'mpu7'` key is not a physical detector — it is the conventional label for the co-added, MPU-averaged spectrum produced by the standard NICER pipeline (`nicerl3-spect`) after good-detector screening. It is the **only** allowed detector key under NICER, so `indices['NICER'][obs]['mpu7']` is always a single-element list of one XSPEC spectrum index. The key is kept to preserve the uniform `instrument → obsid → detector → [spec_idx, ...]` shape across all instruments.
 
+**The session mark.** `session_mark()` hashes what the XSPEC session holds: for each loaded spectrum, in index order, its data group, its noticed channels and the bytes of its spectrum, background, RMF and ARF files (a name that reads no file is hashed as its name). `check_mark(indices)` raises `ValueError` unless `indices` holds a `'mark'` equal to the session's now: `fit_tbfeo_plabs_polconst_diskbb_polconst_relxillCp` and the `skills/session.py` tools (`run_fit`, `xspec_status`, `plot_fit`, `plot_iqu`) call it first, so a fit, a status or a plot is always of the data the `load_data` result it was given names (a later `load_data`, a cleared session or a changed noticed range is refused: load again). The model is not part of the mark.
+
 **IXPE responses from the installed ixpeobssim.** ixpeobssim writes its own CALDB path into the `RESPFILE`/`ANCRFILE` of the PHA files it bins, so a PHA names the CALDB of whichever ixpeobssim binned it (here a human environment's, or a pip --user install since removed, in which case XSPEC loads the spectrum with no response). A toolkit call runs in its package's environment, so its responses are that environment's: for each IXPE source spectrum (XSPEC uses the source's response for its background), `load_data` and `red_ixpe.HR` read both names through `xspec_help.assign_responses`, and an absolute name under an `ixpeobssim/caldb/` tree is read at the same relative path inside the installed ixpeobssim's CALDB (`ixpeobssim.IXPEOBSSIM_CALDB`, `xspec_help.resolve_response`), whether or not the named file exists. Each file read in place of the header's is assigned to the spectrum and named in a printed `Response: <file> <key>: <path inside the CALDB>` line, under one line naming the installed CALDB root. The installed file named under another spelling of its path (a symlinked mount) is kept as named. A file the installed CALDB lacks raises `FileNotFoundError` naming both paths. The PHA files are left as they are.
+
+---
+
+#### `xspec_help.fit_tbfeo_plabs_polconst_diskbb_polconst_relxillCp(indices, ...)` (the `fit_tbfeo_hss` tool)
+
+Defines and fits `constant * tbfeo * plabs * (polconst*diskbb + polconst*relxillCp)` for Cyg X-1 in the HSS (the same scope warning as below applies).
+
+```python
+def fit_tbfeo_plabs_polconst_diskbb_polconst_relxillCp(
+    indices: dict,
+    spec_pref: list[str] = ['NuSTAR', 'NICER', 'IXPE'],
+    audit_data: bool = True,
+    log_path: str | None = None,
+    chatter_level: int = 10,
+    start: dict = TBFEO_HSS_START,
+    n_iterations: int = 10,
+) -> dict
+```
+
+- `indices`: `load_data`'s result; `check_mark(indices)` runs first.
+- `spec_pref`: picks the reference data group as below.
+- `start`: every value the fit starts from, `{'group1', 'reference_group', 'other_groups'}`, each
+  `{"<component>.<parameter>": {"values": v, "frozen": f}}` (either key optional; `v` a number or
+  XSPEC's `[value, delta, min, bot, top, max]`), set by `set_start(model, start, unlink=False)`:
+  every group but the reference gets `other_groups`, each named parameter unlinked first (by default
+  `constant.factor` freed and `plabs.index` freed from `[0, 0.1, -3, -3, 3, 3]`); the reference gets
+  `reference_group` (by default `constant.factor` frozen at 1, `plabs.index` frozen); then data group
+  1's model gets `group1` (by default `plabs.coef` frozen at 1 and Fit 5 of thermal_emission.ipynb:
+  `TBfeo.nH` 0.40 frozen, `polconst.psi` 63 free, `polconst_6.psi` -27 frozen, `polconst_6.A` 0.03,
+  `diskbb.Tin` 0.43, `diskbb.norm` 1.3e5, `relxillCp` `Incl` 37, `a` 0.998, `Index1` 3, `logN` 15,
+  `Afe` 7 and `kTe` 100 frozen, `Rin` -2.5 and `gamma` 2.05 free, `logxi` 3, `refl_frac` 1). The
+  default `TBFEO_HSS_START` equals the manifest's declared default of `start` (a test reads both), so
+  each tool call's receipt records the start it ran with. Each group must name at least the
+  parameters the default names (a start leaving one out would fit from XSPEC's own default):
+  otherwise `ValueError` listing the missing ones, before anything is set.
+- `n_iterations`: `Fit.nIterations` for the fit (default 10, XSPEC's own), set before it, so the
+  result does not depend on an earlier `run_fit`'s setting.
+- `log_path`: the model and fit summary go to the log at `chatter_level` (`Xset.logChatter`, restored
+  afterwards); the console keeps its chatter, so the call's printed text holds only what it returns.
+
+Returns `{'fit_stat', 'dof', 'free', 'stdout', 'exit_code'}` and, with `log_path`, `products` naming
+the log. `free` is `free_parameters()`: every parameter neither frozen nor linked at the best fit with
+XSPEC's sigma, `{"model": {data group: {"<component>.<parameter>": {"value", "sigma"}}}, "response":
+{spectrum: {"gain.<parameter>": {"value", "sigma"}}}}` (groups and spectra as text; a spectrum's gain
+parameters while its gain is on, `Response.gain.isOn`); `stdout` prints it (`free_lines(free)`), one
+`<data group|spectrum> <n> <name> = <value> +/- <sigma>` line each.
 
 ---
 
@@ -389,12 +437,22 @@ Extracts XSPEC plot data for one spectrum and rebins to coarser energy edges usi
 
 ---
 
-#### `xspec_help.group_pha(infile, outfile, e_edges)`
+#### `xspec_help.group_pha(pha, member, outfile, e_edges, staged=None)` and `group_pha_file(infile, outfile, e_edges)`
 
-Writes a grouped copy of a PHA file with custom energy bin edges derived from the file's own RMF EBOUNDS. Load `outfile` into XSPEC instead of `infile` when coarser binning is needed. A relative `RESPFILE`, `ANCRFILE` or `BACKFILE` name that resolves next to `infile` is written as that absolute path: XSPEC reads a relative name against its working directory, so the copy then loads from any folder.
+`group_pha` (the tool) groups one file of a stored product: `pha` is the product's record (its key
+ends in `recipe.json`), staged with `storelib.stage_in` below `staged` (default `group_pha_staged/` in
+the working folder, apart from `load_data`'s `staged/`, whose NICER and NuSTAR copies it edits), each
+file checked against its recorded hash; `member` is the file's path inside the product. A record of
+one object, or a member that is no file of the product, raises
+`ValueError`, the latter naming the product's files: a member is one of the files the product's
+`recipe.json` lists, so a file lying beside them in the staged folder is none. It then calls
+`group_pha_file`.
+
+`group_pha_file` writes a grouped copy of a PHA file with custom energy bin edges derived from the file's own RMF EBOUNDS. Load `outfile` into XSPEC instead of `infile` when coarser binning is needed. A relative `RESPFILE`, `ANCRFILE` or `BACKFILE` name that resolves next to `infile` is written as that absolute path: XSPEC reads a relative name against its working directory, so the copy then loads from any folder.
 
 ```python
-group_pha(infile: str, outfile: str, e_edges: sequence[float]) -> dict
+group_pha(pha: dict, member: str, outfile: str, e_edges: sequence[float], staged: str | None = None) -> dict
+group_pha_file(infile: str, outfile: str, e_edges: sequence[float]) -> dict
 ```
 
 Returns `{'products': [{'path': outfile, 'caption': ...}], 'stdout', 'exit_code'}`.
@@ -404,7 +462,7 @@ Example:
 e_bins = [2., 3., 4., 5., 6., 8.]
 q_src = red_ixpe.get_pha_q(f_src)
 q_grp = q_src.replace('.fits', '_grp.fits')
-xspec_help.group_pha(q_src, q_grp, e_bins)
+xspec_help.group_pha_file(q_src, q_grp, e_bins)
 AllData(f'{grp}:{idx} {q_grp}')
 ```
 
@@ -650,8 +708,8 @@ under `figures`. `plot_fit` appends `.png` to a name without it; `plot_iqu` drop
 | Tool | Output argument | Default name | Returned |
 |---|---|---|---|
 | `group_pha` | `outfile` (file) | `grouped.pha` | `products`: the grouped PHA |
-| `fit_tbfeo_hss` | `log_path` (file) | `fit_tbfeo_hss.log` | `products`: the fit log; `fit_stat`, `dof` |
-| `run_fit` | `log_path` (file) | `run_fit.log` | `products`: the fit log; `fit_stat`, `dof`, `stat_per_dof` |
+| `fit_tbfeo_hss` | `log_path` (file) | `fit_tbfeo_hss.log` | `products`: the fit log; `fit_stat`, `dof`, `free` |
+| `run_fit` | `log_path` (file) | `run_fit.log` | `products`: the fit log; `fit_stat`, `dof`, `stat_per_dof`, `free` |
 | `plot_fit` | `save_path` (file) | `fit.png` | `figures`: one PNG |
 | `plot_iqu` | `save_path_prefix` (prefix) | `iqu` | `figures`: `<prefix>_DU<n>.png` per DU |
 
@@ -660,6 +718,27 @@ under `figures`. `plot_fit` appends `.png` to a name without it; `plot_iqu` drop
 copies (`XFLT0001 = 'Stokes:0'`) so XSPEC tells them from IXPE Stokes spectra; the stored objects stay
 as they are.
 
+**Return roles** (each entry's `returns`): what each returned key and text output is, for the
+runtime's value boxes. `load_data`: `/IXPE`, `/NICER`, `/NuSTAR` echo `epoch` (the indices are
+computed from it alone), `/mark` measured, `$stdout` log. `fit_tbfeo_hss`, `run_fit`: `/fit_stat`,
+`/dof`, `/stat_per_dof`, `/free` measured, `$stdout` measured (it prints those values; the XSPEC
+summary goes to the log only), `$products` log (the fit log mixes fitted values with the start's
+constants). `xspec_status`: statistics, `/n_spectra` (`AllData.nSpectra`) and `/n_groups` measured,
+`/model_expression` constant, `$stdout` measured. `plot_fit`, `plot_iqu`:
+`$stdout` and `$products` log (a figure carries no value). `group_pha`: `$stdout` log, `$products`
+measured.
+
+**Declared defaults.** Every code value that shapes a result is an argument with a manifest
+`default` equal to the function's signature default (`tests/test_manifest.py` reads both from the
+source): `load_data`'s three energy ranges (parameters) and `nustar_use_bkg`, `clear_existing`,
+`chatter` (settings); `fit_tbfeo_hss`'s `start` (a parameter) and `spec_pref`, `audit_data`,
+`n_iterations`;
+`run_fit`'s `n_iterations`; `plot_iqu`'s `e_bins`; `plot_fit`'s `plot_type`.
+
+`fit_tbfeo_hss`, `run_fit`, `xspec_status`, `plot_fit` and `plot_iqu` take `load_data`'s result as
+`indices` (kind `data`, passed by reference to that result) and check its mark first.
+`group_pha` takes a store record (`pha`) and the member's path (`member`); it reads no path argument.
+
 `group_pha` reads its input's `RESPFILE` and `ANCRFILE` through `resolve_response`, writes the
 files it reads into the copy's header, and names each one read in place of the header's in
 stdout. It raises on a spectrum whose `RESPFILE` is `none` (the NICER spectra here) or names a
@@ -667,8 +746,9 @@ response found nowhere.
 
 Tests (`tests/test_outputs.py`) write under a folder of their own (`tmp_path / "out"`) and read the
 data sets only; those that load or reduce spectra store them in a throwaway store first (the root
-conftest's `store` fixture). `tests/test_staged_layout.py` checks the readers on a staged ObsID
-folder and `load_data`'s record checks.
+conftest's `store` fixture), as does `group_pha`'s record test. `tests/test_staged_layout.py` checks the
+readers on a staged ObsID folder and `load_data`'s record checks. `tests/test_manifest.py` (no XSPEC)
+checks every entry's `returns` and that every declared default is the function's own.
 
 ## IXPE background filtering
 
@@ -754,3 +834,28 @@ Instrumental background rejection follows the method described in [Di Marco et a
   into `outdir` and returns them, like `pcube`; `PHA_TOOL`/`PHA_VERSION`/`source`/`staged` are gone. Its
   data test checks the local outputs; the IXPE spectra the loading tests read are seeded through the
   CI seed channel (`seed`).
+- 2026-11-28 — **Return roles and declared defaults** (auto_research value boxes, row 2). Every
+  manifest entry declares `returns` (the role of each returned key and of `$stdout`/`$products`).
+  `load_data`'s energy ranges become `parameter`s with declared defaults (`[2, 8]`, `[1, 10]`,
+  `[4, 50]` keV; signature defaults now lists), `nustar_use_bkg` a setting; its settings declare their
+  defaults. `fit_tbfeo_hss` takes `spec_pref` and `start` (every initial value and frozen flag, the old
+  hard-coded values as its default `TBFEO_HSS_START`, set by `set_start`) and returns and prints
+  `free`, the best-fit value of every free parameter (`free_parameters`, `free_lines`); `run_fit` does
+  too. **Session mark:** `load_data` returns `mark` (`session_mark`); `fit_tbfeo_hss`, `run_fit`,
+  `xspec_status` (now taking `indices`), `plot_fit` and `plot_iqu` refuse indices whose mark is not the
+  session's (`check_mark`), so their receipts' chain through `indices` reaches the stored data they
+  ran on. `run_fit` and `xspec_status` take `indices` (required). **`group_pha` takes a store
+  record** (`pha`) and the member's path (`member`), staged into `group_pha_staged/`; the old function
+  is `group_pha_file`. `plot_iqu`'s `e_bins` default moves into its signature. New
+  `tests/test_manifest.py`; `tests/test_outputs.py` covers the mark, `free` and `group_pha`'s record.
+  `lib/` diverges further from the mirrored working directory (`sync_from_src.sh` would revert this).
+- 2026-11-28 — Stateless review fixes (row 2). `fit_tbfeo_hss` writes its model and fit summary to the
+  log at `Xset.logChatter` and leaves the console's chatter alone (the console table of start values
+  landed in its `$stdout`, declared measured); it takes `n_iterations` (default 10, XSPEC's own; an
+  earlier `run_fit` left its own on the session) and refuses a `start` that leaves out a parameter the
+  default names. `free` carries each value's `sigma` and the free gain parameters of each spectrum
+  (`{"model", "response"}`). `xspec_status`'s `n_spectra` is `AllData.nSpectra` (it was the number of
+  data groups) and `n_groups` is new. `load_data(clear_existing=False)` adds after the spectra the
+  session holds (it overwrote spectrum 1 and data group 1). Ungated tests on a faked spectrum
+  (`dummyrsp` + `fakeit`): the mark, `free_parameters`, `run_fit`, `xspec_status`, a linked parameter,
+  the start refusal, `set_start`'s order; each tool's returned keys checked against its declared roles.

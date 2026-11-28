@@ -25,7 +25,11 @@ every line — no guessing").
 - **`lib/heasarc_help.py`** — `acquire(...)`, the abstracted human/LLM entry; wires the engine to
   `storelib.produce`.
 - **`skills/__init__.py`** — `TOOL_MANIFEST` (pure data; no astroquery import) wrapping `acquire`,
-  declaring `writes: ["db"]` and `algorithm_version`.
+  declaring `writes: ["db"]`, `algorithm_version` and `returns`: `/obsid` and `/mission` echo the
+  arguments, `/*/bucket` echoes `mission`, `/*/store` is constant (the store the process's keys reach),
+  `/record`, `/level2_evt`, `/downloaded`, `/locked`, `/archive`, `/files`, `/days_until_public` and
+  `/note` are measured, and `$stdout` is a log (it prints only with `chatter`, which the tool never
+  passes). `timeout_s` shapes no result, so it declares no default.
 - **`tool_config.yaml`** — the call timeout ceiling and `env: archive` (`envs/archive/`: astroquery,
   astropy, boto3 + awscrt, s3fs, psycopg).
 
@@ -213,3 +217,5 @@ gzip handling were pinned by a live NICER `acquire` run on 2026-06-17 (see
   `state_mismatch`); a lagging archive fails the production naming both values. The keyword match was
   checked on IXPE 01250101, NuSTAR 30702017002 and NICER 4690010101 (its archive header, 2026-11-11); the processing date has no header keyword and is
   not compared. Fixture events are FITS headers stating the row's versions.
+- 2026-11-28 — The manifest declares `returns` (auto_research value boxes, row 2; roles above); the
+  store tests check that every key `acquire` returns has a declared role.

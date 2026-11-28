@@ -34,6 +34,22 @@ validator enforces before a call runs:
   them), as the data catalog lists it; the runtime pins a record given without its `version_id` to
   the current version and records the version read.
 
+## Return roles and declared defaults
+
+Every `TOOL_MANIFEST` entry declares `returns`: the role of each value it returns, so `auto_research`
+can show every cited value in its box (measured, chosen, fixed). Keys are JSON pointers into the
+returned value (a segment `*` matches any key or index; a pattern covers everything under it; the
+deepest match wins); roles are `"measured"` (computed from data), `"constant"` (a value of the code)
+or `{"role": "echo", "of": <argument or list of arguments>}` (a copy of arguments, or computed from them
+alone). Two keys name the text outputs: `$stdout` (the printed text) and `$products` (the declared
+products' text, for a tool with an `output` argument), each `"measured"` when the numbers it states are
+results or `"log"` otherwise (a number quoted from a log is refused as evidence). A listing tool
+declares `"returns": "navigation"` (`data_catalog`): where to look, never a value to rest on.
+
+A code value that shapes a result is an argument with a declared `default` equal to the function's own
+signature default, so a call that leaves it out records the value it ran with (`load_data`'s energy
+ranges, `fit_tbfeo_hss`'s `start`).
+
 A tool entry that stores products also declares `writes` (the stores it writes, e.g. `["db"]`) and
 `algorithm_version` (text bumped whenever what it stores changes). A manifest with a property lacking
 a kind, or a writer without its version, is refused at launch and at the authoring gate.
@@ -69,7 +85,9 @@ one of that `recipe.json`. In this toolkit:
 - **short hash** = the first digits of the product's recipe hash (tool, `algorithm_version`,
   settings and the records it read): the same recipe is made once, and a new one has its own folder.
 
-`catalog_utils.data_catalog` lists the products with their records; `heasarc_utils.acquire` stores a
+Every store read and write goes through `storelib` by record and is declared in the tool's manifest
+entry (`writes`, `reads`, or a `record` argument); `storelib/tests/test_toolkit_store_access.py`
+checks the declarations against the code. `catalog_utils.data_catalog` lists the products with their records; `heasarc_utils.acquire` stores a
 download; `xspec_utils.load_data` takes the records of the products it loads.
 
 ## Software environments
@@ -114,3 +132,8 @@ reading the store without a `record` argument declares `reads: ["db"]` (`data_ca
   key already holding other bytes fails a production as an ordinary failure (`storelib`).
 - 2026-11-10 — Tests stage store inputs through the seed channel (`seed` fixture); `data_catalog`
   declares `reads: ["db"]`; only a manifest tool writes the store (`red_ixpe.pha` writes locally).
+- 2026-11-28 — Return roles (auto_research value boxes, row 2): every manifest entry declares
+  `returns`; code values that shape a result are declared defaults; the XSPEC fit, status and plot tools
+  take `load_data`'s result and check its session mark; `group_pha` takes a store record.
+- 2026-11-28 — Store access formalised: every read and write through `storelib` by record, declared in
+  the manifest (`storelib.read_range` for the catalog's header read); a test checks it.

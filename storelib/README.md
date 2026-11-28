@@ -18,6 +18,7 @@ each (kind, subject)'s "current" pointer; this package is the tool side of that 
 tool process (jailed; AWS_* + PG* + TOOLKIT_STORE from the runtime, AR_TOOLKIT_COMMIT + AR_ENV_FINGERPRINT beside them)
   reads   resolve(record)            HEAD by version id: size + recorded sha256
           stage_in(records, folder)  GET by version id, checked; a recipe.json record = its whole product
+          read_range(record, n)      the first n bytes: one ranged GET by version id (a header read)
           remote / open_remote       s3fs version_aware, the version id in every request
   writes  produce(...)               catalog.claim(recipe)
                                        claimed  → make(work) in a temporary folder of the working folder
@@ -105,6 +106,9 @@ out = storelib.produce(bucket="ixpe", kind="pha", subject="02008201",
 - `stage_in(records, folder, *, read_only=True)` → local paths: a product record gives
   `<folder>/<bucket>/<kind>/<subject>/<short hash>/`, an object record `<folder>/<bucket>/<key>`.
 - `resolve(record)` → `{store, bucket, key, version_id, size, sha256}`.
+- `read_range(record, length, *, s3=None)` → the first `length` bytes of the record's version (one
+  ranged `GetObject` naming its version id; fewer when the object is shorter); `s3` reuses a client
+  across reads; `StoreError` when the store holds no such version.
 - `remote(record)` → `(url, storage_options)` for astropy's `fits.open(url, use_fsspec=True,
   fsspec_kwargs=...)`; `open_remote(record)` → a seekable binary file.
 - `check_record(record, *, pinned=True)`, `is_product(record)`, `product_folder(record)`, `normalise(value)`,
@@ -155,3 +159,10 @@ auto_research's CI pipeline, or its `tests/test_toolkit_store.py`).
   without a version id is read back like a 412 (same bytes → that version, other bytes → an honest
   failure); the abort after a 412 is guarded (mirrors auto_research's `store/ingest.py`). Tests: a
   versionless answer, a 412 over the same bytes, a 412 over other bytes.
+- 2026-11-28 — `read_range(record, length)`: a header read by record (the data catalog's level-2 header
+  read moves here from its own S3 call). `tests/test_toolkit_store_access.py`: every manifest tool that
+  reaches `storelib` (directly or through toolkit functions it calls) declares `writes`, `reads` or a
+  `record` argument, every declaration is used, and no `*_utils` package imports a store client
+  (`boto3`, `botocore`, `s3fs`, `fsspec`, `psycopg`, `psycopg2`) or names an `s3://` URL. The walk follows
+  `storelib` however it is imported, toolkit functions in other modules and callbacks; a `produce` in
+  the reach needs `writes`, and `writes` needs one (stateless review, store access).

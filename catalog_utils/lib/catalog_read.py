@@ -86,10 +86,10 @@ def _header_cards(fh) -> dict[str, str]:
 
 def _source_name(s3, record: dict) -> str | None:
     """The source a level-2 event file names in its header (FITS ``OBJECT``; without one, its
-    ``RA_OBJ``/``DEC_OBJ``), or ``None``. A name outside :data:`_NAME_RE` is not shown."""
+    ``RA_OBJ``/``DEC_OBJ``), or ``None``, read through ``storelib.read_range`` (the record's version).
+    A name outside :data:`_NAME_RE` is not shown."""
     try:
-        head = s3.get_object(Bucket=record["bucket"], Key=record["key"], VersionId=record["version_id"],
-                             Range=f"bytes=0-{_HEAD_BYTES - 1}")["Body"].read()
+        head = storelib.read_range(record, _HEAD_BYTES, s3=s3)
     except Exception:  # noqa: BLE001 - a header that cannot be read leaves the line without a name
         return None
     cards = _header_cards(io.BytesIO(head))
@@ -155,7 +155,7 @@ def data_catalog(mission=None, kind=None, subject=None) -> str:
             if level2 is not None:
                 locked = heasarc.is_locked(level2)
                 if not locked:
-                    name = _source_name(s3, {"bucket": bkt, "key": f"{folder}/{level2}",
+                    name = _source_name(s3, {"store": store, "bucket": bkt, "key": f"{folder}/{level2}",
                                              "version_id": files[level2]})
         status = "current" if is_current else state
         line = (f"- {subject_}{f' ({name})' if name else ''} {kind_} [{status}, {len(files)} files]: "
