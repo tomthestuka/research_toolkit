@@ -7,9 +7,10 @@ store products; see ``README.md``. ``boto3`` and ``psycopg`` are imported only w
 
 from __future__ import annotations
 
-from .store import (STORE_NAME_VARIABLE, ProductBusy, ProductRefused, StoreError, check_record, client, connect, is_product,
-                    normalise, open_remote, produce, product_folder, read_range, remote, resolve, stage_in,
-                    store_name)
+from .store import (STORE_NAME_VARIABLE, STORES_FILE, ProductBusy, ProductRefused, StoreError, check_record, client, connect,
+                    is_product, normalise, open_remote, produce, product_folder, reachable, read_range, remote, resolve,
+                    stage_in, store_name, toolkit_stores)
 
-__all__ = ["STORE_NAME_VARIABLE", "ProductBusy", "ProductRefused", "StoreError", "check_record", "client", "connect", "is_product",
-           "normalise", "open_remote", "produce", "product_folder", "read_range", "remote", "resolve", "stage_in", "store_name"]
+__all__ = ["STORE_NAME_VARIABLE", "STORES_FILE", "ProductBusy", "ProductRefused", "StoreError", "check_record", "client",
+           "connect", "is_product", "normalise", "open_remote", "produce", "product_folder", "reachable", "read_range",
+           "remote", "resolve", "stage_in", "store_name", "toolkit_stores"]

@@ -57,6 +57,76 @@ def test_a_process_without_store_keys_is_told_which_are_unset(monkeypatch):
         storelib.client()
 
 
+# ------------------------------------------------------------------ the store a record names (no store)
+
+
+class _Untouched:
+    """An S3 client stand-in that fails any request: a refused record reaches no store."""
+
+    def __getattr__(self, name):
+        raise AssertionError(f"the store was asked ({name}) for a record it must refuse")
+
+
+def _reads(record, tmp_path):
+    """Every read of ``record`` storelib offers, each with the stand-in client where it takes one."""
+    return [lambda: storelib.resolve(record, s3=_Untouched()), lambda: storelib.read_range(record, 4, s3=_Untouched()),
+            lambda: storelib.stage_in(record, tmp_path, s3=_Untouched()),
+            lambda: storelib.stage_in([record], tmp_path, s3=_Untouched()),
+            lambda: storelib.remote(record), lambda: storelib.open_remote(record)]
+
+
+def _production(record=None):
+    return lambda: storelib.produce(bucket=BUCKET, kind="test", subject="s", tool="t", algorithm_version="1",
+                                    settings={}, inputs=[record] if record else [], make=lambda work: None)
+
+
+def test_toolkit_stores_are_the_ones_its_tool_config_names():
+    import yaml
+
+    assert storelib.toolkit_stores() == tuple(yaml.safe_load(storelib.STORES_FILE.read_text())["stores"])
+
+
+def test_a_record_of_another_store_than_the_process_keys_reach_is_refused_naming_both(tmp_path, monkeypatch):
+    monkeypatch.setenv("TOOLKIT_STORE", "db")
+    monkeypatch.setenv("AR_TOOLKIT_COMMIT", "0" * 40)
+    monkeypatch.setenv("AR_ENV_FINGERPRINT", "test")
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_ENDPOINT_URL_S3", "PGHOST", "PGUSER", "PGDATABASE"):
+        monkeypatch.delenv(name, raising=False)  # a refusal comes before any client is made
+    other = {"store": "aux", "bucket": BUCKET, "key": "raw/1/a/recipe.json", "version_id": "v1"}
+    for read in [*_reads(other, tmp_path), _production(other)]:
+        with pytest.raises(storelib.StoreError, match=r"names the store 'aux'.*keys reach the store 'db' \(TOOLKIT_STORE\)"):
+            read()
+    # One record of another store among several refuses the whole staging before the first is read.
+    with pytest.raises(storelib.StoreError, match="'aux'"):
+        storelib.stage_in([{**other, "store": "db"}, other], tmp_path, s3=_Untouched())
+
+
+def test_a_process_on_a_store_the_toolkit_is_not_used_on_reads_and_writes_nothing(tmp_path, monkeypatch):
+    monkeypatch.setenv("TOOLKIT_STORE", "aux")
+    monkeypatch.setenv("AR_TOOLKIT_COMMIT", "0" * 40)
+    monkeypatch.setenv("AR_ENV_FINGERPRINT", "test")
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_ENDPOINT_URL_S3", "PGHOST", "PGUSER", "PGDATABASE"):
+        monkeypatch.delenv(name, raising=False)
+    record = {"store": "aux", "bucket": BUCKET, "key": "raw/1/a/x.fits", "version_id": "v1"}
+    said = r"keys reach the store 'aux' \(TOOLKIT_STORE\), and this toolkit is used on 'db' only"
+    for act in [*_reads(record, tmp_path), _production(record), _production()]:
+        with pytest.raises(storelib.StoreError, match=said):
+            act()
+
+
+@pytest.mark.parametrize("text", ["env: archive\n", "stores: []\n", "stores: [db, ' ']\n", "stores: db\n", ": :\n"])
+def test_a_toolkit_naming_no_store_is_refused(tmp_path, monkeypatch, text):
+    (tmp_path / "tool_config.yaml").write_text(text)
+    monkeypatch.setattr(st, "STORES_FILE", tmp_path / "tool_config.yaml")
+    st.toolkit_stores.cache_clear()
+    try:
+        with pytest.raises(storelib.StoreError, match="stores"):
+            storelib.toolkit_stores()
+    finally:
+        monkeypatch.undo()
+        st.toolkit_stores.cache_clear()
+
+
 # ------------------------------------------------------------------ production
 
 
@@ -144,8 +214,9 @@ def test_a_range_read_names_the_version_and_returns_the_first_bytes(store, tmp_p
         storelib.read_range({**one, "version_id": "no-such-version"}, 8)
 
 
-def test_a_range_read_names_its_version_and_refuses_what_it_cannot_read():
+def test_a_range_read_names_its_version_and_refuses_what_it_cannot_read(monkeypatch):
     """No store: the S3 client (outside this code) answers with what the read asked for."""
+    monkeypatch.setenv("TOOLKIT_STORE", "db")
     asked = []
 
     class Body:

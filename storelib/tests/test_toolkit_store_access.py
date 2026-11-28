@@ -2,7 +2,11 @@
 
 Read from the source (no tool is imported or run): a manifest tool whose function, or a toolkit function
 it calls, names ``storelib`` declares the store access (``writes``, ``reads`` or a ``record`` argument), and
-a tool declaring one reaches ``storelib``; no ``*_utils`` package imports a store client itself.
+a tool declaring one reaches ``storelib``; no ``*_utils`` package imports a store client itself; every
+store a manifest names is one the toolkit is used on (``storelib.toolkit_stores``). Only ``acquire``
+(fetch raw data, or reuse the stored copy) and ``data_catalog`` (a listing) turn an identifier (an ObsID,
+a source name, a date) into a store record: no other tool reaches the ``storelib`` functions that find
+stored data without a record (:data:`IDENTIFIER_LOOKUPS`); every other tool takes records.
 """
 
 from __future__ import annotations
@@ -17,6 +21,13 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGES = sorted(p.name for p in ROOT.glob("*_utils") if (p / "skills" / "__init__.py").is_file())
 CLIENTS = ("boto3", "botocore", "s3fs", "fsspec", "psycopg", "psycopg2")
+#: The ``storelib`` functions that find stored data without a record: the catalog's connection (SQL by
+#: subject, kind, bucket) and a bare S3 client (keys listed by a prefix an identifier names).
+IDENTIFIER_LOOKUPS = frozenset({"connect", "client"})
+#: The tools that turn an identifier into a store record: the archive download (it stores the
+#: observation, or answers with the stored copy through its production's recipe claim) and the catalog
+#: listing (navigation, its answer is records).
+IDENTIFIER_DOORS = frozenset({"research_toolkit.heasarc_utils.acquire", "research_toolkit.catalog_utils.data_catalog"})
 
 
 def _module_file(module: str) -> Path | None:
@@ -114,6 +125,29 @@ def test_a_tool_reaching_the_store_declares_it_and_a_declaration_is_used(package
     assert ("produce" in _store_names(entry["module"], entry["fn"])) == bool(entry.get("writes")), tool
 
 
+@pytest.mark.parametrize("package, tool, entry", ENTRIES, ids=[tool for _p, tool, _e in ENTRIES])
+def test_only_acquire_and_the_catalog_turn_an_identifier_into_a_record(package, tool, entry):
+    found = _store_names(entry["module"], entry["fn"]) & IDENTIFIER_LOOKUPS
+    assert tool in IDENTIFIER_DOORS or not found, (
+        f"{tool} finds stored data without a record (storelib.{', storelib.'.join(sorted(found))}): take the "
+        "record as an argument of kind record; only acquire and data_catalog turn an identifier into a record")
+
+
+def test_the_identifier_doors_are_manifest_tools():
+    """A door renamed or removed would leave the rule above guarding a name no tool holds."""
+    assert IDENTIFIER_DOORS <= {tool for _p, tool, _e in ENTRIES}
+
+
+@pytest.mark.parametrize("package, tool, entry", ENTRIES, ids=[tool for _p, tool, _e in ENTRIES])
+def test_every_store_a_manifest_names_is_one_the_toolkit_is_used_on(package, tool, entry):
+    import storelib
+
+    named = [*(entry.get("writes") or []), *(entry.get("reads") or [])]
+    unknown = [n for n in named if n not in storelib.toolkit_stores()]
+    assert not unknown, (f"{tool} names the store(s) {unknown}; the toolkit is used on {list(storelib.toolkit_stores())} "
+                         f"(stores: in {storelib.STORES_FILE.name})")
+
+
 @pytest.mark.parametrize("package", PACKAGES)
 def test_no_toolkit_package_opens_a_store_client_of_its_own(package):
     for path in (ROOT / package).rglob("*.py"):
@@ -136,6 +170,10 @@ def test_the_walk_sees_a_store_reached_through_another_module():
     assert not _reaches_storelib("xspec_utils.lib.xspec_help", "group_pha_file")
     assert _reaches_storelib("catalog_utils.lib.catalog_read", "data_catalog")
     assert "produce" in _store_names("heasarc_utils.lib.heasarc_help", "acquire")
+    # The catalog listing queries the catalog; the loader and the grouping only stage records.
+    assert "connect" in _store_names("catalog_utils.lib.catalog_read", "data_catalog")
+    assert not _store_names("xspec_utils.lib.xspec_help", "load_data") & IDENTIFIER_LOOKUPS
+    assert not _store_names("xspec_utils.lib.xspec_help", "group_pha") & IDENTIFIER_LOOKUPS
 
 
 IMPORT_STYLES = {
@@ -161,3 +199,27 @@ def test_the_walk_follows_every_import_style(tmp_path, monkeypatch, source, reac
     monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
     monkeypatch.setattr(sys.modules[__name__], "PACKAGES", ["probe_utils"])
     assert _reaches_storelib("probe_utils.lib.tool", "tool") is reaches
+
+
+LOOKUP_STYLES = {
+    "import storelib\ndef tool(obsid):\n    return storelib.connect().execute('SELECT 1')\n": {"connect"},
+    "from storelib import client\ndef tool(obsid):\n    return client().list_object_versions(Bucket='b', Prefix=obsid)\n":
+        {"client"},
+    "from helper import find\ndef tool(obsid):\n    return find(obsid)\n": {"connect"},
+    "import helper\ndef tool(r):\n    return helper.fetch(r)\n": set(),
+}
+
+
+@pytest.mark.parametrize("source, found", LOOKUP_STYLES.items())
+def test_the_walk_sees_a_lookup_by_identifier_however_it_is_reached(tmp_path, monkeypatch, source, found):
+    """The identifier rule's walk on a package of its own: a catalog query or a bare S3 client, directly
+    or through a helper, is seen; staging a record is not a lookup."""
+    package = tmp_path / "probe_utils" / "lib"
+    package.mkdir(parents=True)
+    (package / "helper.py").write_text("import storelib\ndef fetch(r):\n    return storelib.stage_in(r, '.')\n"
+                                       "def find(obsid):\n    with storelib.connect() as conn:\n"
+                                       "        return conn.execute('SELECT 1', (obsid,)).fetchall()\n")
+    (package / "tool.py").write_text(source)
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
+    monkeypatch.setattr(sys.modules[__name__], "PACKAGES", ["probe_utils"])
+    assert _store_names("probe_utils.lib.tool", "tool") & IDENTIFIER_LOOKUPS == found

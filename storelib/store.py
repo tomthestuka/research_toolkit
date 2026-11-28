@@ -6,6 +6,10 @@ environment variables (``AWS_ACCESS_KEY_ID``, ``AWS_SECRET_ACCESS_KEY``, ``AWS_E
 catalog, read by libpq itself), and ``AR_TOOLKIT_COMMIT`` / ``AR_ENV_FINGERPRINT`` for the provenance a
 product carries. It reads no credentials file and no configuration.
 
+Every read and write names the store it reaches: a record naming another store than this process's
+keys reach (``TOOLKIT_STORE``), or a store this toolkit is not used on (``stores:`` in this package's
+``tool_config.yaml``, :func:`toolkit_stores`), is refused before the store is asked.
+
 Reading (every read names a version):
 
 * :func:`resolve` — a record's object version: its size and recorded sha256 (HEAD by version id);
@@ -32,6 +36,7 @@ integrity" (full-object and composite checksums); botocore's S3 service model (`
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import json
 import math
@@ -45,6 +50,8 @@ from . import contract as c
 #: The variable naming the store this process's keys reach (the runtime and the CI pipeline set it):
 #: the name a product's records carry.
 STORE_NAME_VARIABLE = "TOOLKIT_STORE"
+#: The file naming the stores this toolkit is used on (its ``stores:`` list).
+STORES_FILE = Path(__file__).resolve().with_name("tool_config.yaml")
 #: S3's largest single PUT (5 GiB); a larger object is uploaded in parts.
 SINGLE_PUT_MAX = 5 * 1024 ** 3
 #: The part size of a multipart upload (S3: 5 MiB to 5 GiB per part, at most 10,000 parts).
@@ -138,6 +145,49 @@ def store_name() -> str:
     return name
 
 
+@functools.lru_cache(maxsize=1)
+def toolkit_stores() -> tuple[str, ...]:
+    """The names of the stores this toolkit is used on, as :data:`STORES_FILE` lists them (``stores:``);
+    raises :class:`StoreError` when it lists none or does not read."""
+    try:
+        import yaml
+
+        config = yaml.safe_load(STORES_FILE.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001 - named in the refusal
+        raise StoreError(f"{STORES_FILE} does not read ({type(exc).__name__}: {exc}); its stores: names the "
+                         "stores this toolkit is used on") from exc
+    names = config.get("stores") if isinstance(config, dict) else None
+    if not isinstance(names, list) or not names or any(
+            not isinstance(n, str) or not n.strip() or n != n.strip() for n in names):
+        raise StoreError(f"{STORES_FILE}: stores: lists the names of the stores this toolkit is used on, as "
+                         f"text; got {names!r}")
+    return tuple(names)
+
+
+def _declared(store: str) -> str:
+    """``store`` (this process's, :func:`store_name`) when this toolkit is used on it; else
+    :class:`StoreError` naming both."""
+    declared = toolkit_stores()
+    if store not in declared:
+        raise StoreError(f"this process's keys reach the store {store!r} ({STORE_NAME_VARIABLE}), and this toolkit "
+                         f"is used on {', '.join(map(repr, declared))} only (stores: in {STORES_FILE.parent.name}/"
+                         f"{STORES_FILE.name}); run it on one of those, or name {store!r} there")
+    return store
+
+
+def reachable(record) -> dict:
+    """``record`` (checked, :func:`check_record`) when it names the store this process's keys reach
+    (:func:`store_name`) and this toolkit is used on that store (:func:`toolkit_stores`); else
+    :class:`StoreError` naming both stores. Every read and write of a record passes it."""
+    record = check_record(record)
+    store = _declared(store_name())
+    if record["store"] != store:
+        raise StoreError(f"the record {record['bucket']}/{record['key']} names the store {record['store']!r}, and "
+                         f"this process's keys reach the store {store!r} ({STORE_NAME_VARIABLE}): pass a record of "
+                         f"{store!r}, as its data catalog lists them")
+    return record
+
+
 def _provenance() -> tuple[str, str]:
     values = tuple(os.environ.get(n, "").strip() for n in (TOOLKIT_COMMIT_VARIABLE, ENV_FINGERPRINT_VARIABLE))
     missing = [n for n, v in zip((TOOLKIT_COMMIT_VARIABLE, ENV_FINGERPRINT_VARIABLE), values) if not v]
@@ -219,8 +269,9 @@ def _code(exc) -> str:
 def resolve(record, *, s3=None) -> dict:
     """The object version ``record`` names: ``{store, bucket, key, version_id, size, sha256}``, the
     sha256 as the producer recorded it in the object's metadata (``None`` when it carries none).
-    Raises :class:`StoreError` when the store holds no such version."""
-    record = check_record(record)
+    Raises :class:`StoreError` when the store holds no such version, or ``record`` names another store
+    (:func:`reachable`)."""
+    record = reachable(record)
     s3 = s3 or client()
     from botocore.exceptions import ClientError
 
@@ -281,12 +332,11 @@ def stage_in(records, folder, *, read_only: bool = True, s3=None) -> list[Path]:
     product's file already staged with its listed bytes is kept: the recipe file is read again every
     time, so the store's record of the call names the product and, through it, every listed version. A
     single object is read again every time."""
-    records = [records] if isinstance(records, dict) else list(records)
+    records = [reachable(r) for r in ([records] if isinstance(records, dict) else list(records))]
     base = Path(folder)
     s3 = s3 or client()
     out = []
     for record in records:
-        record = check_record(record)
         bucket = record["bucket"]
         if is_product(record):
             target = _local_name(base, bucket, record["key"])
@@ -315,8 +365,9 @@ def stage_in(records, folder, *, read_only: bool = True, s3=None) -> list[Path]:
 def read_range(record, length: int, *, s3=None) -> bytes:
     """The first ``length`` bytes of ``record``'s version: one ranged GET naming its version id (S3
     ``GetObject`` ``Range`` and ``VersionId``), for a header read that need not stage the object; fewer
-    when the object is shorter. Raises :class:`StoreError` when the store holds no such version."""
-    record = check_record(record)
+    when the object is shorter. Raises :class:`StoreError` when the store holds no such version, or
+    ``record`` names another store (:func:`reachable`)."""
+    record = reachable(record)
     if type(length) is not int or length < 1:
         raise ValueError(f"read_range reads a positive whole number of bytes, not {length!r}")
     s3 = s3 or client()
@@ -337,8 +388,9 @@ def read_range(record, length: int, *, s3=None) -> bytes:
 def remote(record) -> tuple[str, dict]:
     """``(url, storage_options)`` of ``record``'s version for fsspec readers, e.g. astropy's
     ``fits.open(url, use_fsspec=True, fsspec_kwargs=storage_options)`` (s3fs ``version_aware``; the
-    version id rides in the URL, so every request names it)."""
-    record = check_record(record)
+    version id rides in the URL, so every request names it); a record of another store is refused
+    (:func:`reachable`)."""
+    record = reachable(record)
     _require(_S3_VARIABLES)
     options = {"version_aware": True, "endpoint_url": os.environ["AWS_ENDPOINT_URL_S3"],
                "config_kwargs": {"s3": {"addressing_style": "path"}}}
@@ -347,10 +399,10 @@ def remote(record) -> tuple[str, dict]:
 
 def open_remote(record):
     """A binary, seekable file of ``record``'s version, read lazily over S3 (s3fs, ``version_aware``)."""
-    import s3fs
-
     url, options = remote(record)
     record = check_record(record)
+    import s3fs
+
     fs = s3fs.S3FileSystem(**options)
     return fs.open(f"{record['bucket']}/{record['key']}", "rb", version_id=record["version_id"])
 
@@ -501,8 +553,9 @@ def _is_marker(key: str) -> bool:
     return len(parts) == 4 and parts[-1] == c.RECIPE_FILE
 
 
-def _reused(claim: dict, bucket: str) -> dict:
-    """The answer for a recipe the catalog already holds; refused when it lies in another bucket."""
+def _reused(claim: dict, bucket: str, store: str) -> dict:
+    """The answer for a recipe the catalog already holds; refused when it lies in another bucket or names
+    another store than ``store`` (this process's)."""
     objects = claim["objects"]
     markers = [o for o in objects if _is_marker(o["key"])]
     if len(markers) != 1:
@@ -510,6 +563,9 @@ def _reused(claim: dict, bucket: str) -> dict:
     if markers[0]["bucket"] != bucket:
         raise StoreError(f"recipe {claim['recipe_hash']} is stored in bucket {markers[0]['bucket']!r}, not {bucket!r}: "
                          "name the bucket in the recipe's settings to make it another product")
+    if markers[0]["store"] != store:
+        raise StoreError(f"recipe {claim['recipe_hash']} is recorded in the store {markers[0]['store']!r}, and this "
+                         f"process's keys reach the store {store!r} ({STORE_NAME_VARIABLE})")
     return {"status": "reused", "recipe_hash": claim["recipe_hash"],
             "record": {k: markers[0][k] for k in c.RECORD_KEYS}, "objects": objects}
 
@@ -558,9 +614,9 @@ def produce(*, bucket: str, kind: str, subject: str, tool: str, algorithm_versio
     ``{store, bucket, key, version_id, sha256, size}``.
     """
     commit, fingerprint = _provenance()
-    store = store_name()
+    store = _declared(store_name())
     recipe = {"kind": kind, "subject": subject, "tool": tool, "algorithm_version": algorithm_version,
-              "settings": normalise(dict(settings)), "inputs": [check_record(r) for r in inputs]}
+              "settings": normalise(dict(settings)), "inputs": [reachable(r) for r in inputs]}
     for name in ("kind", "subject", "tool", "algorithm_version"):
         value = recipe[name]
         if not isinstance(value, str) or not value.strip() or value != value.strip() or (
@@ -577,7 +633,7 @@ def produce(*, bucket: str, kind: str, subject: str, tool: str, algorithm_versio
                                      (json.dumps(recipe), int(lease_s))).fetchone())
         status, recipe_hash = claim["status"], claim["recipe_hash"]
         if status == "reuse":
-            return _reused(claim, bucket)
+            return _reused(claim, bucket, store)
         if status == "in_progress":
             raise ProductBusy(f"another unit ({claim['owner']}) is making this product, its claim held until "
                               f"{claim['lease_until']}; ask again after that (recipe {recipe_hash})")

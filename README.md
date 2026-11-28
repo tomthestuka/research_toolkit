@@ -86,8 +86,12 @@ one of that `recipe.json`. In this toolkit:
   settings and the records it read): the same recipe is made once, and a new one has its own folder.
 
 Every store read and write goes through `storelib` by record and is declared in the tool's manifest
-entry (`writes`, `reads`, or a `record` argument); `storelib/tests/test_toolkit_store_access.py`
-checks the declarations against the code. `catalog_utils.data_catalog` lists the products with their records; `heasarc_utils.acquire` stores a
+entry (`writes`, `reads`, or a `record` argument). The toolkit names the stores it is used on
+(`storelib/tool_config.yaml`, `stores: [db]`), and `storelib` refuses a record naming another store than
+the one the process's keys reach (`TOOLKIT_STORE`) or a store the toolkit does not name. Only `acquire`
+(fetch raw data, or reuse the stored copy) and `data_catalog` (a listing) turn an identifier (an ObsID,
+a source name, a date) into a record; every other tool takes records.
+`storelib/tests/test_toolkit_store_access.py` checks the declarations and these doors against the code. `catalog_utils.data_catalog` lists the products with their records; `heasarc_utils.acquire` stores a
 download; `xspec_utils.load_data` takes the records of the products it loads.
 
 ## Software environments
@@ -137,3 +141,6 @@ reading the store without a `record` argument declares `reads: ["db"]` (`data_ca
   take `load_data`'s result and check its session mark; `group_pha` takes a store record.
 - 2026-11-28 — Store access formalised: every read and write through `storelib` by record, declared in
   the manifest (`storelib.read_range` for the catalog's header read); a test checks it.
+- 2026-11-28 — The store check and one door from identifier to record (user rulings): the toolkit names
+  its stores (`storelib/tool_config.yaml` `stores:`), `storelib` refuses a record of another store; only
+  `acquire` and `data_catalog` turn an identifier into a record; both tested.

@@ -52,6 +52,13 @@ tool process (jailed; AWS_* + PG* + TOOLKIT_STORE from the runtime, AR_TOOLKIT_C
   the CI pipeline sets for its throwaway store (`store_name()`); a product's records carry it, and a
   process with no name claims nothing. A manifest's `writes` names the store declaratively (`["db"]`);
   the launch checks it against the configured stores.
+- **The store check.** The toolkit names the stores it is used on in this package's `tool_config.yaml`
+  (`stores: [db]`, `toolkit_stores()`). Every read (`resolve`, `stage_in`, `read_range`, `remote`,
+  `open_remote`) and every write (`produce`: its store and each input record) refuses, before any
+  client is made, a record naming another store than `TOOLKIT_STORE`, and a process whose
+  `TOOLKIT_STORE` the toolkit does not name; the refusal names both stores (`reachable(record)`). A
+  reuse whose recorded product names another store is refused too. Every manifest `writes`/`reads`
+  names one of the toolkit's stores (`tests/test_toolkit_store_access.py`).
 - **Checksums.** Up to 5 GiB (S3's single-PUT limit) one PUT with the object's SHA-256, which the store
   checks; above, a multipart upload in 256 MiB parts with a CRC64NVME **full-object** checksum named at
   CreateMultipartUpload (S3 takes only CRC-family checksums as full-object checksums of a multipart
@@ -101,7 +108,8 @@ out = storelib.produce(bucket="ixpe", kind="pha", subject="02008201",
   package's own tests are the exception, being the helper's. `make(work)` returns the files to store (paths in `work`), or `None` for every
   regular file there (symbolic links left out). Raises `ProductBusy` (another unit holds a live claim),
   `ProductRefused` (the catalog holds the recipe as failed or nondeterministic), `StoreError` (the
-  store refused, no keys, `TOOLKIT_STORE`, `AR_TOOLKIT_COMMIT` or `AR_ENV_FINGERPRINT` unset: then nothing is claimed),
+  store refused, no keys, `TOOLKIT_STORE`, `AR_TOOLKIT_COMMIT` or `AR_ENV_FINGERPRINT` unset, a store the
+  toolkit is not used on, an input record of another store: then nothing is claimed),
   or what `make` raised (the claim given up with that reason).
 - `stage_in(records, folder, *, read_only=True)` → local paths: a product record gives
   `<folder>/<bucket>/<kind>/<subject>/<short hash>/`, an object record `<folder>/<bucket>/<key>`.
@@ -111,6 +119,9 @@ out = storelib.produce(bucket="ixpe", kind="pha", subject="02008201",
   across reads; `StoreError` when the store holds no such version.
 - `remote(record)` → `(url, storage_options)` for astropy's `fits.open(url, use_fsspec=True,
   fsspec_kwargs=...)`; `open_remote(record)` → a seekable binary file.
+- `reachable(record)` → the checked record when it names the store `TOOLKIT_STORE` names and the toolkit
+  is used on that store; else `StoreError` naming both. `toolkit_stores()` → the names `stores:` lists
+  in `tool_config.yaml` (`STORES_FILE`), `StoreError` when it lists none.
 - `check_record(record, *, pinned=True)`, `is_product(record)`, `product_folder(record)`, `normalise(value)`,
   `client()` (boto3 S3, path-style, from the environment), `connect()` (psycopg, autocommit, libpq `PG*`).
 - `contract` — the names the orchestration's reconciler reads, mirrored here (the toolkit imports
@@ -127,6 +138,8 @@ imported only when a function runs, so the package imports in any Python. Enviro
 | Symbol | Meaning |
 |---|---|
 | `STORE_NAME_VARIABLE`, `store_name()` | `TOOLKIT_STORE`: the store this process's keys reach, and its name. |
+| `STORES_FILE`, `toolkit_stores()` | `storelib/tool_config.yaml` and its `stores:`: the stores this toolkit is used on. |
+| `reachable(record)` | The store check every read and write of a record passes (see Architecture). |
 | `SINGLE_PUT_MAX`, `PART_SIZE` | 5 GiB; 256 MiB. |
 | `SHORT_HASH` | 8: the hex digits of a product folder's short hash. |
 | `DEFAULT_LEASE_S` | 3600: a claim's lease (the catalog accepts up to a day). |
@@ -166,3 +179,10 @@ auto_research's CI pipeline, or its `tests/test_toolkit_store.py`).
   (`boto3`, `botocore`, `s3fs`, `fsspec`, `psycopg`, `psycopg2`) or names an `s3://` URL. The walk follows
   `storelib` however it is imported, toolkit functions in other modules and callbacks; a `produce` in
   the reach needs `writes`, and `writes` needs one (stateless review, store access).
+- 2026-11-28 — The store check (user ruling 1): `stores: [db]` in `tool_config.yaml` names the stores the
+  toolkit is used on (`toolkit_stores()`, `STORES_FILE`); `reachable(record)` refuses, before any client is
+  made, a record naming another store than `TOOLKIT_STORE` and a process on a store the toolkit does not
+  name, naming both; every read and `produce` (its store, its inputs, a reuse's record) pass it.
+  `tests/test_toolkit_store_access.py`: every manifest `writes`/`reads` names a toolkit store; only
+  `acquire` and `data_catalog` reach `storelib.connect` or `storelib.client` (the functions that find
+  stored data without a record; user ruling 2), checked on the tools and on a probe package.

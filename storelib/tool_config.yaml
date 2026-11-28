@@ -2,3 +2,8 @@
 
 # The software environment storelib's tests run in (envs/archive/: psycopg and boto3 for the store).
 env: archive
+
+# The stores this toolkit is used on, by the names the host gives them (TOOLKIT_STORE; auto_research's
+# `stores:`). storelib refuses a read or write of a record naming any other store, and every manifest
+# `writes`/`reads` names one of these (storelib/tests/test_toolkit_store_access.py).
+stores: [db]

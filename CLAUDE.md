@@ -246,10 +246,15 @@ envs/<id>/
   and library code never calls `storelib.produce`. A tool reading the store without a `record`
   argument declares `reads: ["db"]`. No tool calls another manifest tool: shared logic lives in `lib/`.
   **Every store read and write goes through `storelib`, by record**, and the manifest declares it
-  (`writes`, `reads`, or a `record` argument); no `*_utils` package opens a store client itself, and no
-  tool finds stored data by a bare identifier (an ObsID, a source name) except through the catalog,
-  whose answer is records (`data_catalog`, `reads`). `storelib/tests/test_toolkit_store_access.py`
-  checks the declarations against the code.
+  (`writes`, `reads`, or a `record` argument); no `*_utils` package opens a store client itself. **One
+  door from identifier to record:** only `acquire` (fetch raw data, or reuse the stored copy) and
+  `data_catalog` (a listing, navigation) turn an identifier (an ObsID, a source name, a date) into a
+  store record; every other tool takes records, and reaches neither `storelib.connect` nor
+  `storelib.client`. **The store check:** the toolkit names the stores it is used on
+  (`storelib/tool_config.yaml` `stores:`); `storelib` refuses a record naming another store than
+  `TOOLKIT_STORE`, or a store the toolkit does not name, and every manifest `writes`/`reads` names one
+  of them. `storelib/tests/test_toolkit_store_access.py` checks the declarations and the doors against
+  the code.
 
 ---
 
@@ -315,3 +320,8 @@ envs/<id>/
 - 2026-11-28 — §7: store access formalised (every read and write through `storelib` by record,
   declared in the manifest; no store client in a `*_utils` package; checked by
   `storelib/tests/test_toolkit_store_access.py`).
+- 2026-11-28 — §7 (user rulings): one door from identifier to record (`acquire`, `data_catalog`; no other
+  tool reaches `storelib.connect`/`client`); the store check (`stores:` in `storelib/tool_config.yaml`,
+  every `storelib` read and write refuses a record of another store than `TOOLKIT_STORE` or of a store
+  the toolkit does not name); both checked by `storelib/tests/test_toolkit_store_access.py` and
+  `storelib/tests/test_store.py`.
