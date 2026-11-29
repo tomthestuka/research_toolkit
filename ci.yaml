@@ -1,0 +1,14 @@
+# The toolkit's own CI jobs. auto_research's CI pipeline runs each one, after its own required jobs,
+# on every change a coding session proposes (and in the coder's run_ci), reported as toolkit.<name>.
+# Read once at each run's launch from the launch commit; a coding session cannot change this file.
+#
+# A job: {name, tests: [paths below the root, outside every *_utils package and envs/], marks: a pytest
+# -m expression (default: the fast tests, "not slow and not live"), env: an envs/<name> environment
+# (default: the contract's default_env)}. Every tests/ folder outside the packages is named by a job.
+jobs:
+  # The store helper's checks, among them the store-access check (test_toolkit_store_access.py): every
+  # store read and write goes through storelib by record and is declared in the manifests.
+  # envs/archive/ is the environment storelib/tool_config.yaml names (psycopg and boto3).
+  - name: storelib
+    tests: [storelib/tests/]
+    env: archive
