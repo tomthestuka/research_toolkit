@@ -651,6 +651,7 @@ def test_pha_writes_its_spectra_into_its_folder_and_only_reads_its_inputs(tmp_pa
     assert _mtimes(IXPE_ROOT / obs / "event_l2") == real
 
 
+@pytest.mark.slow
 @pytest.mark.data("cygx1_ixpe")
 def test_pha_refuses_before_reducing_what_it_cannot_reduce(tmp_path):
     from xspec_utils.lib import red_ixpe
