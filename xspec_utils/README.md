@@ -54,13 +54,10 @@ Joint_data_ana/
 Source the HEASoft and CALDB environment before launching Python/Jupyter:
 
 ```bash
-# HEASoft
-export HEADAS=/opt/heasoft/heasoft-6.34/x86_64-pc-linux-gnu-libc2.34
+# HEASoft (HEASARC's conda build: HEADAS is the heasoft/ folder inside its conda prefix)
+conda activate /path/to/heasoft-prefix
+export HEADAS=/path/to/heasoft-prefix/heasoft
 . "$HEADAS/headas-init.sh"
-
-# Conda (or your preferred Python env)
-source /opt/Anaconda/anaconda3/bin/activate
-conda activate astropy_env
 
 # CALDB
 export CALDB=/path/to/CALDB
