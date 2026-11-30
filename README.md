@@ -10,7 +10,7 @@ Orientation and conventions for coding agents: see [CLAUDE.md](CLAUDE.md). Each 
 - [`heasarc_utils/`](heasarc_utils/README.md) — acquire: download archive data for an ObsID
   and store it as a product in the data store. It reaches the HEASARC archive
   (`astroquery.heasarc`) for the missions its profile registry holds: IXPE (only what a level-2
-  analysis reads: `event_l2/`, `auxil/`, a README, the `hk/` attitude files), NICER and NuSTAR (the
+  analysis reads: `event_l2/`, `auxil/`, a README, the `hk/` attitude and orbit files), NICER and NuSTAR (the
   whole ObsID folder). *(LLM toolkit)*
 - [`catalog_utils/`](catalog_utils/README.md) — `data_catalog`: the products the data store holds,
   each with its record, read-only. *(LLM toolkit)*
@@ -147,4 +147,5 @@ reading the store without a `record` argument declares `reads: ["db"]` (`data_ca
   its stores (`storelib/tool_config.yaml` `stores:`), `storelib` refuses a record of another store; only
   `acquire` and `data_catalog` turn an identifier into a record; both tested.
 - 2026-11-29 — `heasarc_utils.acquire` stores of an IXPE observation only what a level-2 analysis reads
-  (`event_l2/`, `auxil/`, a README, the `hk/` attitude files; 01002901: 2.79 GiB of 34.0); `algorithm_version` 2.
+  (`event_l2/`, `auxil/`, a README, the `hk/` attitude and orbit files; 01002901: 2.85 GiB of 34.0);
+  `algorithm_version` 2.

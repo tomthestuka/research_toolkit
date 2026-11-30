@@ -10,7 +10,7 @@ Given `(obsid, mission)`, download the observation from the HEASARC archive and 
 [`storelib`](../storelib/README.md), as the product `raw/<obsid>/<short hash>/` in the mission's bucket
 of the store the process's keys reach (`storelib.store_name()`, `TOOLKIT_STORE`): the ObsID folder's files at their paths in that folder (`event_l2/...`,
 `xti/event_cl/...`), beside the product's `recipe.json`. For IXPE only what a level-2 analysis reads is
-fetched and stored (`event_l2/`, `auxil/`, a README, the `hk/` attitude files; below); for NICER and
+fetched and stored (`event_l2/`, `auxil/`, a README, the `hk/` attitude and orbit files; below); for NICER and
 NuSTAR the whole ObsID folder. The result names the product's record, which
 the analysis tools take, and the record of its level-2 event.
 
@@ -59,11 +59,14 @@ Facts the live runs pinned down (don't "fix" them back):
 - **IXPE fetches only what a level-2 analysis reads** (user ruling 2026-11-29, "L2 only";
   `heasarc.IXPE_FETCH`): `event_l2/*` (all three detector units), `auxil/*`, `README*`/`readme*` at the
   ObsID folder's top, and `hk/*_det[123]_att_*.fits*`, the Level-1 attitude files `ixpecalcarf` takes as
-  `attfiles` (HEASoft help `ixpecalcarf.py`). Nothing from `event_l1/` and no other `hk/` file. For
-  01002901 that is 2.79 GiB stored (event_l2 0.86, attitude 1.89, auxil 0.04; no README) of the
-  34.0 GiB the whole folder held, and ~1.5 GB transferred of 9.15 GB (compressed). Each detector unit's
-  level-2 event and attitude file is needed (`heasarc.IXPE_NEED`): an ObsID folder lacking one fails
-  before any transfer.
+  `attfiles` (HEASoft help `ixpecalcarf.py`), and `hk/*_all_orb_*.fits*`, the orbit files `barycorr`
+  takes as `orbitfiles` (main's ruling 2026-11-29; one per segment of a segmented observation). Nothing
+  from `event_l1/` and no other `hk/` file. For 01002901 that is 2.85 GiB stored (event_l2 0.86,
+  attitude 1.89, orbit 0.07, auxil 0.04; no README) of the 34.0 GiB the whole folder held, and ~1.5 GB
+  transferred of 9.15 GB (compressed). Each detector unit's level-2 event and attitude file, and an
+  orbit file, are needed (`heasarc.IXPE_NEED`; every one present in the four listings checked
+  2026-11-29: 01002901, 02007899, 03005801, 01250101): an ObsID folder lacking one fails before any
+  transfer.
   - **The listing** is the archive's HTTPS folder index in Apache's simple-list form (`<folder>/?F=0`,
     [mod_autoindex](https://httpd.apache.org/docs/2.4/mod/mod_autoindex.html#query); checked
     2026-11-29), read with the standard library (`heasarc.list_folder`, `heasarc._get` the test seam)
@@ -76,6 +79,11 @@ Facts the live runs pinned down (don't "fix" them back):
     file's name (astroquery 0.4.11 `_download_s3`, `_copy_sciserver`); each file is found by its name in
     its folder's download and must arrive exactly once. Both the `heasarc` and `aws` hosts were run on
     01002901's small files on 2026-11-29.
+
+- **Known issues** (accepted 2026-11-29): IXPE component event files (`event_l2/..._evt2_vNN_cNN.fits`,
+  e.g. 02007899) fail the level-2 matcher (`_IXPE_BASE_EVT`), and `xspec_utils`' `red_ixpe` globs miss
+  them too; the IXPE listing always reads HEASARC's HTTPS index whatever the download host, so a HEASARC
+  outage, or a reprocessing between listing and download, fails the call loudly.
 
 ## Interfaces / Usage
 
@@ -264,3 +272,6 @@ gzip handling were pinned by a live NICER `acquire` run on 2026-06-17 (see
 - 2026-11-29 — Stateless review fixes: `IXPE_NEED` also asks each detector unit's level-2 event (all
   three, before any transfer); a link naming a scheme is no index entry; the fake archive reads each
   host's own link column, and a store-free test runs `download_obsid` on all three hosts.
+- 2026-11-29 — Main's rulings: the IXPE selection and `IXPE_NEED` add the orbit files
+  `hk/*_all_orb_*` (barycorr's `orbitfiles`; 01002901: 2.85 GiB stored); known issues recorded
+  (component event files, the HTTPS listing).

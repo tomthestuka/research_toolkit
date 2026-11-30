@@ -300,11 +300,16 @@ def _nustar_level2(paths: list[str], obsid: str) -> str:
 #: three detector units, the auxiliary files, the observation's README when it has one, and the Level-1
 #: attitude files ``ixpecalcarf`` takes as ``attfiles`` (HEASoft help ``ixpecalcarf.py``: "Full path name
 #: of an input Level 1 attitude file"; HEASARC keeps them as ``hk/ixpe<obsid>_det<n>_att_v<NN>.fits.gz``,
-#: checked 2026-11-29 on 01002901). Nothing from ``event_l1/`` (29 GiB of 35 for 01002901) and no other
+#: checked 2026-11-29 on 01002901), and the orbit files ``hk/ixpe<obsid>_all_orb_v<NN>.fits.gz``
+#: ``barycorr`` takes as ``orbitfiles`` (main's ruling 2026-11-29; one per segment of a segmented
+#: observation, e.g. 02007899). Nothing from ``event_l1/`` (29 GiB of 35 for 01002901) and no other
 #: ``hk/`` file is fetched. The trailing ``*`` keeps each pattern tolerant of ``.gz`` and ``.gpg``.
-IXPE_FETCH = ("event_l2/*", "auxil/*", "README*", "readme*", "hk/*_det[123]_att_*.fits*")
-IXPE_NEED = tuple(f"{folder}/*_det{n}_{kind}_*.fits*" for n in (1, 2, 3)
-                  for folder, kind in (("event_l2", "evt2"), ("hk", "att")))
+#: Every pattern of ``IXPE_NEED`` matched in the four listings checked 2026-11-29 (01002901, 02007899,
+#: 03005801, 01250101).
+IXPE_FETCH = ("event_l2/*", "auxil/*", "README*", "readme*", "hk/*_det[123]_att_*.fits*",
+              "hk/*_all_orb_*.fits*")
+IXPE_NEED = (*(f"{folder}/*_det{n}_{kind}_*.fits*" for n in (1, 2, 3)
+               for folder, kind in (("event_l2", "evt2"), ("hk", "att"))), "hk/*_all_orb_*.fits*")
 
 MISSIONS: dict[str, MissionProfile] = {
     "ixpe": MissionProfile(catalog="ixmaster", level2=_ixpe_level2, fetch=IXPE_FETCH, need=IXPE_NEED),

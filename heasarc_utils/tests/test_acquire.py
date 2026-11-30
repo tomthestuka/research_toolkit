@@ -29,7 +29,7 @@ IXPE_LOCKED_REL = "event_l2/ixpe{obsid}_det1_evt2_v03.fits.gz" + heasarc.LOCK_SU
 # The level-2 events of the other two detector units and the Level-1 attitude files (ixpecalcarf's
 # attfiles), one per detector unit: an IXPE download must hold them all.
 IXPE_REST = [*(f"event_l2/ixpe{{obsid}}_det{n}_evt2_v01.fits.gz" for n in (2, 3)),
-            *(f"hk/ixpe{{obsid}}_det{n}_att_v03.fits.gz" for n in (1, 2, 3))]
+            *(f"hk/ixpe{{obsid}}_det{n}_att_v03.fits.gz" for n in (1, 2, 3)), "hk/ixpe{obsid}_all_orb_v03.fits.gz"]
 IXPE_REST_LOCKED = [rel + heasarc.LOCK_SUFFIX for rel in IXPE_REST]
 # What a fake archive serves for a mission when a test names no files.
 DEFAULT_FILES = {"ixpe": [LEVEL2_REL["ixpe"], *IXPE_REST], "nicer": [LEVEL2_REL["nicer"]],
@@ -434,8 +434,8 @@ def test_an_ixpe_download_fetches_only_what_a_level2_analysis_reads(archive, tmp
 
     served = [r.format(obsid=obsid) for r in IXPE_ARCHIVE]
     wanted = sorted(r for r in served if r.startswith(("event_l2/", "auxil/")) or r == "README"
-                    or "_att_" in r)
-    assert len(wanted) == 3 + 10 + 1 + 3
+                    or "_att_" in r or "_all_orb_" in r)
+    assert len(wanted) == 3 + 10 + 1 + 3 + 1
     base = _url("ixpe", obsid)
     assert sorted(u[len(base):] for u in requested) == wanted, "one link per wanted file, nothing else"
     assert sorted(listed) == ["?F=0", "auxil/?F=0", "event_l2/?F=0", "hk/?F=0"], "event_l1/ is never listed"
@@ -447,7 +447,7 @@ def test_an_ixpe_download_fetches_only_what_a_level2_analysis_reads(archive, tmp
     assert (folder / f"hk/ixpe{obsid}_det2_att_v03.fits").read_bytes() == _fits(), "gunzipped at its path"
 
 
-@pytest.mark.parametrize("absent", ["_det2_att_", "_det3_evt2_"])
+@pytest.mark.parametrize("absent", ["_det2_att_", "_det3_evt2_", "_all_orb_"])
 def test_an_ixpe_observation_lacking_a_detectors_file_downloads_nothing(archive, absent):
     obsid, requested = OBSID["ixpe"], []
     archive("ixpe", obsid, files=[r for r in IXPE_ARCHIVE if absent not in r], requested=requested)
@@ -495,7 +495,7 @@ def test_download_obsid_lands_the_selection_at_its_paths_on_every_host(tmp_path,
     paths = heasarc.download_obsid(cls.locate_data(None), obsid, str(tmp_path), fetch=heasarc.IXPE_FETCH,
                                    need=heasarc.IXPE_NEED, host=host)
     wanted = sorted(_plain(r.format(obsid=obsid)) for r in IXPE_ARCHIVE
-                    if r.startswith(("event_l2/", "auxil/")) or r == "README" or "_att_" in r)
+                    if r.startswith(("event_l2/", "auxil/")) or r == "README" or "_att_" in r or "_all_orb_" in r)
     assert paths == wanted and len(requested) == len(wanted)
     assert not (tmp_path / ".download").exists()
 
@@ -506,6 +506,9 @@ def test_a_pattern_matches_segment_by_segment():
     assert not heasarc.matches("README", "event_l2/*") and heasarc.matches("README", "README*")
     att = "hk/*_det[123]_att_*.fits*"
     assert heasarc.matches("hk/ixpe01002901_det3_att_v03.fits.gz.gpg", att)
+    orb = "hk/*_all_orb_*.fits*"
+    assert heasarc.matches("hk/ixpe02007801_all_orb_v01.fits.gz", orb)
+    assert not heasarc.matches("hk/ixpe01002901_all_adc_0100_v03.fits.gz", orb)
     assert not heasarc.matches("hk/ixpe01002901_det3_gti_v02.fits.gz", att)
     assert not heasarc.matches("hk/ixpe01002901_all_att_v03.fits.gz", att)
     assert not heasarc.matches("event_l1/ixpe01002901_det1_evt1_v02.fits.gz", "event_l2/*")
@@ -548,6 +551,6 @@ def test_live_the_ixpe_selection_of_01002901_holds_what_a_level2_analysis_reads(
     assert [r for r in rels if r.startswith("event_l2/")] == [
         f"event_l2/ixpe01002901_det{n}_evt2_v02.fits.gz" for n in (1, 2, 3)]
     assert [r for r in rels if r.startswith("hk/")] == [
-        f"hk/ixpe01002901_det{n}_att_v03.fits.gz" for n in (1, 2, 3)]
+        "hk/ixpe01002901_all_orb_v03.fits.gz", *(f"hk/ixpe01002901_det{n}_att_v03.fits.gz" for n in (1, 2, 3))]
     assert "auxil/tape.cat" in rels and not any(r.startswith("event_l1/") for r in rels)
     assert all(any(heasarc.matches(r, p) for r in rels) for p in heasarc.IXPE_NEED)
