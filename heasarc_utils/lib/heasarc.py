@@ -303,7 +303,8 @@ def _nustar_level2(paths: list[str], obsid: str) -> str:
 #: checked 2026-11-29 on 01002901). Nothing from ``event_l1/`` (29 GiB of 35 for 01002901) and no other
 #: ``hk/`` file is fetched. The trailing ``*`` keeps each pattern tolerant of ``.gz`` and ``.gpg``.
 IXPE_FETCH = ("event_l2/*", "auxil/*", "README*", "readme*", "hk/*_det[123]_att_*.fits*")
-IXPE_NEED = ("hk/*_det1_att_*.fits*", "hk/*_det2_att_*.fits*", "hk/*_det3_att_*.fits*")
+IXPE_NEED = tuple(f"{folder}/*_det{n}_{kind}_*.fits*" for n in (1, 2, 3)
+                  for folder, kind in (("event_l2", "evt2"), ("hk", "att")))
 
 MISSIONS: dict[str, MissionProfile] = {
     "ixpe": MissionProfile(catalog="ixmaster", level2=_ixpe_level2, fetch=IXPE_FETCH, need=IXPE_NEED),
@@ -396,11 +397,12 @@ def list_folder(url: str, timeout_s: float = 1800.0) -> tuple[list[str], list[st
     """``(files, folders)`` directly in the archive folder ``url`` names, read from its HTTPS index in
     Apache's simple-list form (``?F=0``, mod_autoindex: https://httpd.apache.org/docs/2.4/mod/mod_autoindex.html#query;
     HEASARC's ``FTP/`` area answers so, checked 2026-11-29). Only relative links naming an entry count
-    (the parent link is absolute, the sort links start with ``?``); a folder's link ends in ``/``."""
+    (the parent link is absolute, the sort links start with ``?``, a link naming a scheme is no entry);
+    a folder's link ends in ``/``."""
     page = _Links()
     page.feed(_get(url.rstrip("/") + "/?F=0", timeout_s))
     names = [urllib.parse.unquote(h) for h in page.hrefs
-             if not h.startswith(("/", "?", "#", ".")) and "://" not in h]
+             if not h.startswith(("/", "?", "#", ".")) and ":" not in h]
     files = sorted({n for n in names if "/" not in n})
     folders = sorted({n[:-1] for n in names if n.endswith("/") and "/" not in n[:-1]})
     return files, folders

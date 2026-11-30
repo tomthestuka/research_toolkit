@@ -62,7 +62,8 @@ Facts the live runs pinned down (don't "fix" them back):
   `attfiles` (HEASoft help `ixpecalcarf.py`). Nothing from `event_l1/` and no other `hk/` file. For
   01002901 that is 2.79 GiB stored (event_l2 0.86, attitude 1.89, auxil 0.04; no README) of the
   34.0 GiB the whole folder held, and ~1.5 GB transferred of 9.15 GB (compressed). Each detector unit's
-  attitude file is needed (`heasarc.IXPE_NEED`): an ObsID folder lacking one fails before any transfer.
+  level-2 event and attitude file is needed (`heasarc.IXPE_NEED`): an ObsID folder lacking one fails
+  before any transfer.
   - **The listing** is the archive's HTTPS folder index in Apache's simple-list form (`<folder>/?F=0`,
     [mod_autoindex](https://httpd.apache.org/docs/2.4/mod/mod_autoindex.html#query); checked
     2026-11-29), read with the standard library (`heasarc.list_folder`, `heasarc._get` the test seam)
@@ -175,7 +176,9 @@ the HEASARC tar's layout or flat as S3 and SciServer land it), and a fake folder
 lists them as HEASARC's index does, so the resolve/gunzip/store/reuse/reprocessing/encryption paths run
 without network or astroquery, against a throwaway store (the root conftest's `store` fixture; skipped
 with its reason without one). The IXPE selection is tested on 01002901's own file names: what is
-requested and stored, a missing attitude file, a listed file that never arrives or lands twice; NICER and NuSTAR still
+requested and stored on each host (the links read in the host's own column, also without a store
+through `download_obsid`), a missing attitude file or detector event, a listed file that never arrives
+or lands twice; NICER and NuSTAR still
 take the whole folder. One `live` test lists 01002901's selection from the real archive (no download). The download layout, the `query_tap` resolve path, and
 gzip handling were pinned by a live NICER `acquire` run on 2026-06-17 (see
 `logs/dev/live_acquire_nicer.md`).
@@ -258,3 +261,6 @@ gzip handling were pinned by a live NICER `acquire` run on 2026-06-17 (see
   text names what is stored; `returns` unchanged (same keys). Tests: the selection on 01002901's names
   for both host layouts, a missing attitude file, an undelivered file, whole-folder missions, the index
   parse, and a `live` listing of 01002901.
+- 2026-11-29 — Stateless review fixes: `IXPE_NEED` also asks each detector unit's level-2 event (all
+  three, before any transfer); a link naming a scheme is no index entry; the fake archive reads each
+  host's own link column, and a store-free test runs `download_obsid` on all three hosts.

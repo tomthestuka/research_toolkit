@@ -26,10 +26,13 @@ OBSID = {"ixpe": "01002901", "nicer": "4690010101", "nustar": "30702017002"}
 TREE = {"ixpe": "data/obs/01", "nicer": "data/obs/2022_02", "nustar": "data/obs/07/3"}
 IXPE_LOCKED_REL = "event_l2/ixpe{obsid}_det1_evt2_v03.fits.gz" + heasarc.LOCK_SUFFIX
 # The Level-1 attitude files an IXPE download must hold (ixpecalcarf's attfiles), one per detector unit.
-IXPE_ATT = [f"hk/ixpe{{obsid}}_det{n}_att_v03.fits.gz" for n in (1, 2, 3)]
-IXPE_ATT_LOCKED = [rel + heasarc.LOCK_SUFFIX for rel in IXPE_ATT]
+# The level-2 events of the other two detector units and the Level-1 attitude files (ixpecalcarf's
+# attfiles), one per detector unit: an IXPE download must hold them all.
+IXPE_REST = [*(f"event_l2/ixpe{{obsid}}_det{n}_evt2_v01.fits.gz" for n in (2, 3)),
+            *(f"hk/ixpe{{obsid}}_det{n}_att_v03.fits.gz" for n in (1, 2, 3))]
+IXPE_REST_LOCKED = [rel + heasarc.LOCK_SUFFIX for rel in IXPE_REST]
 # What a fake archive serves for a mission when a test names no files.
-DEFAULT_FILES = {"ixpe": [LEVEL2_REL["ixpe"], *IXPE_ATT], "nicer": [LEVEL2_REL["nicer"]],
+DEFAULT_FILES = {"ixpe": [LEVEL2_REL["ixpe"], *IXPE_REST], "nicer": [LEVEL2_REL["nicer"]],
                  "nustar": [LEVEL2_REL["nustar"]]}
 # The ObsID folder HEASARC serves for IXPE 01002901 (its folder index, 2026-11-29), README added.
 IXPE_ARCHIVE = [
@@ -82,6 +85,16 @@ def _row(processing_date, public_date=None):
             "caldb_version": [CALDBVER], "public_date": [public_date if public_date is not None else 60000.0]}
 
 
+def _links(base: str) -> dict:
+    """What astroquery 0.4.11's ``locate_data`` answers for an ObsID: its link, and the SciServer and S3
+    columns it derives from that link (``/FTP/<path>``; ``<S3 URL scheme>nasa-heasarc/<path>``). The S3
+    column's scheme is an opaque stand-in here (the toolkit's store-access check refuses an S3 URL in
+    its code): the engine only appends a file's path to each column's own ObsID value."""
+    sciserver = f"/FTP/{base.split('FTP/')[1]}".replace("//", "/")
+    return {"access_url": [base], "sciserver": [sciserver], "aws": [f"mirror://nasa-heasarc/{sciserver[5:]}"],
+            "error_message": [""]}
+
+
 def _index(base: str, served: list[str], url: str) -> str:
     """The folder index HEASARC's ``FTP/`` area answers for ``url`` (Apache's simple list, ``?F=0``:
     an absolute parent link, then one relative link per entry, a folder's ending in ``/``)."""
@@ -120,17 +133,20 @@ def _fake(mission, obsid, *, processing_date, found=True, files=None, folder=Non
 
         @classmethod
         def locate_data(cls, tab, catalog_name=None):
-            return {"access_url": [base]}
+            return _links(base)
 
         @classmethod
         def download_data(cls, links, location=None, host=None):
             if downloads is not None:
                 downloads.append(cls.timeout)
-            for url in map(str, links["access_url"]):
+            column = {None: "access_url", "heasarc": "access_url"}.get(host, host)  # astroquery's host column
+            root = _links(base)[column][0]
+            for url, link in zip(map(str, links["access_url"]), map(str, links[column])):
                 if requested is not None:
                     requested.append(url)
-                assert url.startswith(base), url
-                rel = url[len(base):]
+                assert url.startswith(base) and link.startswith(root), (url, link)
+                rel = link[len(root):]
+                assert rel == url[len(base):], "every host's column names the same file"
                 for f in served:
                     if f in lost or (rel and f != rel):
                         continue
@@ -318,7 +334,7 @@ def test_the_manifest_names_the_tool_its_version_and_its_store():
 
 def test_an_encrypted_download_is_stored_locked_and_not_fetched_again_until_public(archive):
     obsid, downloads = "04004001", []
-    archive("ixpe", obsid, files=[IXPE_LOCKED_REL, *IXPE_ATT_LOCKED], tree="data/obs/04",
+    archive("ixpe", obsid, files=[IXPE_LOCKED_REL, *IXPE_REST_LOCKED], tree="data/obs/04",
             public_date=heasarc.mjd_now() + 72, downloads=downloads)
     first = acquire(obsid, "ixpe")
     fetched = len(downloads)
@@ -338,7 +354,7 @@ def test_an_encrypted_download_is_stored_locked_and_not_fetched_again_until_publ
 
 def test_a_public_observation_still_served_encrypted_stores_nothing(archive):
     obsid = "04004002"
-    archive("ixpe", obsid, files=[IXPE_LOCKED_REL, *IXPE_ATT_LOCKED], tree="data/obs/04",
+    archive("ixpe", obsid, files=[IXPE_LOCKED_REL, *IXPE_REST_LOCKED], tree="data/obs/04",
             public_date=heasarc.mjd_now() - 3)
     with pytest.raises(heasarc.HeasarcError, match="still serves it GPG-encrypted"):
         acquire(obsid, "ixpe")
@@ -357,7 +373,7 @@ def test_an_archive_row_without_a_processing_date_is_refused_before_any_claim(ar
 def test_a_decrypted_copy_wins_over_its_encrypted_twin(archive):
     obsid = "04004001"
     archive("ixpe", obsid, tree="data/obs/04",
-            files=[IXPE_LOCKED_REL, LEVEL2_REL["ixpe"].replace("v01", "v03"), *IXPE_ATT])
+            files=[IXPE_LOCKED_REL, LEVEL2_REL["ixpe"].replace("v01", "v03"), *IXPE_REST])
     summary = acquire(obsid, "ixpe")
     assert summary["locked"] is False and not heasarc.is_locked(summary["level2_evt"]["key"])
 
@@ -406,14 +422,15 @@ def test_each_mission_names_its_level2_event_among_the_files(mission, paths, fou
 # ── what an IXPE download fetches (user ruling 2026-11-29, "L2 only") ────────
 
 
-@pytest.mark.parametrize("flat", [False, True], ids=["heasarc-tar", "s3-or-sciserver"])
-def test_an_ixpe_download_fetches_only_what_a_level2_analysis_reads(archive, tmp_path, flat):
+@pytest.mark.parametrize("host, flat", [(None, False), ("aws", True), ("sciserver", True)],
+                         ids=["heasarc-tar", "s3", "sciserver"])
+def test_an_ixpe_download_fetches_only_what_a_level2_analysis_reads(archive, tmp_path, host, flat):
     """Of HEASARC's ObsID folder, an IXPE acquire downloads and stores event_l2/, auxil/, the README and
     the three hk/ attitude files, each by its own link: event_l1/ and the other hk/ files are never
     requested. Both ways a host lands a file link give the same product."""
     obsid, requested, listed = OBSID["ixpe"], [], []
     archive("ixpe", obsid, files=IXPE_ARCHIVE, requested=requested, flat=flat, listed=listed)
-    summary = acquire(obsid, "ixpe")
+    summary = acquire(obsid, "ixpe", host=host)
 
     served = [r.format(obsid=obsid) for r in IXPE_ARCHIVE]
     wanted = sorted(r for r in served if r.startswith(("event_l2/", "auxil/")) or r == "README"
@@ -430,14 +447,15 @@ def test_an_ixpe_download_fetches_only_what_a_level2_analysis_reads(archive, tmp
     assert (folder / f"hk/ixpe{obsid}_det2_att_v03.fits").read_bytes() == _fits(), "gunzipped at its path"
 
 
-def test_an_ixpe_observation_lacking_an_attitude_file_downloads_nothing(archive):
+@pytest.mark.parametrize("absent", ["_det2_att_", "_det3_evt2_"])
+def test_an_ixpe_observation_lacking_a_detectors_file_downloads_nothing(archive, absent):
     obsid, requested = OBSID["ixpe"], []
-    archive("ixpe", obsid, files=[r for r in IXPE_ARCHIVE if "_det2_att_" not in r], requested=requested)
-    with pytest.raises(heasarc.HeasarcError, match=r"_det2_att_"):
+    archive("ixpe", obsid, files=[r for r in IXPE_ARCHIVE if absent not in r], requested=requested)
+    with pytest.raises(heasarc.HeasarcError, match=absent):
         acquire(obsid, "ixpe")
     assert requested == []
     state, reason, _ = _products()[-1]
-    assert state == "failed" and "_det2_att_" in reason
+    assert state == "failed" and absent in reason
 
 
 def test_a_listed_file_the_download_does_not_deliver_stores_nothing(archive):
@@ -467,6 +485,21 @@ def test_nicer_and_nustar_store_the_whole_obsid_folder(archive, tmp_path, missio
         [_plain(r.format(obsid=obsid)) for r in served] + ["recipe.json"])
 
 
+@pytest.mark.parametrize("host, flat", [(None, False), ("aws", True), ("sciserver", True)])
+def test_download_obsid_lands_the_selection_at_its_paths_on_every_host(tmp_path, monkeypatch, host, flat):
+    """No store: the engine alone, through astroquery's links table (built in the host's own column)."""
+    obsid, requested = OBSID["ixpe"], []
+    cls, index = _fake("ixpe", obsid, processing_date=61000.0, files=IXPE_ARCHIVE, requested=requested, flat=flat)
+    monkeypatch.setattr(heasarc, "_heasarc", lambda: cls)
+    monkeypatch.setattr(heasarc, "_get", index)
+    paths = heasarc.download_obsid(cls.locate_data(None), obsid, str(tmp_path), fetch=heasarc.IXPE_FETCH,
+                                   need=heasarc.IXPE_NEED, host=host)
+    wanted = sorted(_plain(r.format(obsid=obsid)) for r in IXPE_ARCHIVE
+                    if r.startswith(("event_l2/", "auxil/")) or r == "README" or "_att_" in r)
+    assert paths == wanted and len(requested) == len(wanted)
+    assert not (tmp_path / ".download").exists()
+
+
 def test_a_pattern_matches_segment_by_segment():
     assert heasarc.matches("event_l2/x.fits", "event_l2/*")
     assert not heasarc.matches("event_l2/sub/x.fits", "event_l2/*")
@@ -490,6 +523,7 @@ def test_the_folder_index_is_read_as_heasarc_serves_it(monkeypatch):
 <h1>Index of /FTP/ixpe/data/obs/01/01002901</h1>
 <ul><li><a href="/FTP/ixpe/data/obs/01/"> Parent Directory</a></li>
 <li><a href="?C=N;O=D"> Name</a></li>
+<li><a href="mailto:x@example.org"> mail</a></li>
 <li><a href="README"> README</a></li>
 <li><a href="auxil/"> auxil/</a></li>
 <li><a href="event_l1/"> event_l1/</a></li>
