@@ -41,7 +41,7 @@ Joint_data_ana/
 
 | Dependency | Version tested | Purpose |
 |---|---|---|
-| [HEASoft](https://heasarc.gsfc.nasa.gov/lheasoft/) | 6.34 | XSPEC, `nicerl2`/`nicerl3-spect`, `nuproducts`, `ftgrouppha` |
+| [HEASoft](https://heasarc.gsfc.nasa.gov/lheasoft/) | 6.37.1 | XSPEC, `nicerl2`/`nicerl3-spect`, `nuproducts`, `ftgrouppha` |
 | [CALDB](https://heasarc.gsfc.nasa.gov/docs/heasarc/caldb/) | current | Calibration files for NICER, NuSTAR, IXPE |
 | Python | >= 3.10 | Type hint syntax (`X | None`, `tuple[...]`) |
 | [ixpeobssim](https://ixpeobssim.readthedocs.io/) | latest | IXPE pipeline (`xpselect`, `xpbin`), IRFs, polarization cubes |
