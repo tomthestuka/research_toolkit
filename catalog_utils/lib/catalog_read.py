@@ -103,6 +103,11 @@ def _source_name(s3, record: dict) -> str | None:
     return f"unnamed in its header; RA {ra:.3f}, Dec {dec:.3f}"
 
 
+#: The products to list. A product's recency (``ps``, ``cs``) is the id of its latest production-starting
+#: claim event (a new claim, a retry, a takeover, its owner restarting after expiry; a renew continues
+#: one). Event ids follow one sequence, so they order claims as they happened; ``claimed_at`` is
+#: wall-clock time, which can step backwards under load, and stays a readable record only (the runtime's
+#: reconciler orders "newest" the same way).
 _QUERY = """
 SELECT o.store, o.bucket, o.key, o.version_id, p.recipe_hash, p.kind, p.subject, p.state,
        p.recipe_hash = c.recipe_hash AS is_current,
@@ -112,12 +117,16 @@ FROM catalog.product p
 JOIN catalog.object o ON o.recipe_hash = p.recipe_hash AND o.key ~ '^[^/]+/[^/]+/[^/]+/recipe\\.json$'
 LEFT JOIN catalog.current c ON c.bucket = p.bucket AND c.kind = p.kind AND c.subject = p.subject
 LEFT JOIN catalog.product cp ON cp.recipe_hash = c.recipe_hash
+CROSS JOIN LATERAL (SELECT coalesce(max(e.id), 0) AS seq FROM catalog.event e WHERE e.recipe_hash = p.recipe_hash
+                    AND e.action IN ('claim', 'claim.retry', 'claim.takeover', 'claim.restart')) ps
+LEFT JOIN LATERAL (SELECT coalesce(max(e.id), 0) AS seq FROM catalog.event e WHERE e.recipe_hash = cp.recipe_hash
+                   AND e.action IN ('claim', 'claim.retry', 'claim.takeover', 'claim.restart')) cs ON true
 WHERE p.state IN ('committed', 'verified')
-  AND (cp.recipe_hash IS NULL OR p.recipe_hash = cp.recipe_hash OR p.claimed_at > cp.claimed_at)
+  AND (cp.recipe_hash IS NULL OR p.recipe_hash = cp.recipe_hash OR ps.seq > cs.seq)
   AND (%(bucket)s::text IS NULL OR o.bucket = %(bucket)s)
   AND (%(kind)s::text IS NULL OR p.kind = %(kind)s)
   AND (%(subject)s::text IS NULL OR p.subject = %(subject)s)
-ORDER BY o.bucket, p.subject, p.kind, p.claimed_at DESC
+ORDER BY o.bucket, p.subject, p.kind, ps.seq DESC
 """
 
 
