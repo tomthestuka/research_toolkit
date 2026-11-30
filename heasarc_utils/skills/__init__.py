@@ -16,7 +16,7 @@ TOOL_MANIFEST = {
         "module": "heasarc_utils.lib.heasarc_help",
         "fn": "acquire",
         "writes": ["db"],
-        "algorithm_version": "1",
+        "algorithm_version": "2",
         "description": (
             "Acquire (download) HEASARC archive data for one IXPE, NICER or NuSTAR observation into "
             "the data store, and return its record. Call this when the data catalog lists no raw "
@@ -31,6 +31,12 @@ TOOL_MANIFEST = {
                 "(event_l2/..., xti/event_cl/..., event_cl/...). The result names the product's "
                 "'record' (pass it to tools that read the observation), the 'level2_evt' record of its "
                 "level-2 event, and 'downloaded'.\n"
+                "WHAT IS STORED: for IXPE, what a level-2 analysis reads: event_l2/ (all three detector "
+                "units), auxil/, the observation's README when it has one, and from hk/ only the Level-1 "
+                "attitude files hk/*_det1_att_*, *_det2_att_*, *_det3_att_* (ixpecalcarf's attfiles) and the orbit "
+                "files hk/*_all_orb_* (barycorr's orbitfiles); "
+                "the rest (event_l1/, the other hk/ files) stays in the archive. For NICER and NuSTAR, the "
+                "whole ObsID folder.\n"
                 "ONE DOWNLOAD PER ARCHIVE STATE: the archive's processing date, software and CALDB "
                 "versions and public status identify the download. When the store already holds that "
                 "download, the call returns its record at once ('downloaded': false); a reprocessed "
@@ -46,7 +52,8 @@ TOOL_MANIFEST = {
                 "default; for large IXPE observations (> 1 GB) that still time out, pass a longer "
                 "'timeout_s' (e.g. 3600).\n"
                 "FAILS loudly, storing nothing, when the ObsID is absent from the archive, the archive "
-                "states no processing date for it, the download yields no level-2 file, the archive still "
+                "states no processing date for it, an IXPE observation lacks a detector unit's level-2 "
+                "event or attitude file or its orbit file, the download yields no level-2 file, the archive still "
                 "serves an older processing than its catalog names (the level-2 header's SOFTVER or CALDBVER "
                 "differs from the row; call again later), or a public observation is still served "
                 "encrypted (call again later)."
