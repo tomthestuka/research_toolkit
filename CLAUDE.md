@@ -213,9 +213,11 @@ envs/<id>/
 - Give paths in `activate.sh` and `boot.py` absolutely: the runtime sources a copy.
 - A tool routed to a pipeline environment runs only in the jail (`agent_os_jail: true`); every
   path `activate.sh` or `boot.py` reads must be on the jail's allow-list or a declared external.
-- `envs/xspec/` serves `xspec_utils`: Python 3.13 and numpy 2.x match HEASoft 6.34's PyXspec
-  build (compiled against Python 3.13 / numpy 2.2), so its lock pins them; it also holds the store's
-  clients (boto3 with awscrt, s3fs, psycopg).
+- `envs/xspec/` serves `xspec_utils`: Python 3.14.7 and numpy 2.5.5 match HEASoft 6.37.1's PyXspec
+  build (its conda package needs python <=3.14.7, cp314, and numpy >=1.25,<3; the human `astropy`
+  environment holding it runs these two), so its lock pins them, with the C++/Fortran runtimes at
+  least those HEASoft's libraries need; it also holds the store's clients (boto3 with awscrt, s3fs,
+  psycopg) and pytest.
 - `envs/archive/` serves `heasarc_utils` and `catalog_utils` (built: astroquery, astropy, boto3 with
   awscrt, s3fs, psycopg, pytest). The derived default environment cannot gain packages and the human
   `astropy` environment lacks the store's clients, so these packages name a built one, named after
@@ -330,3 +332,6 @@ envs/<id>/
 - 2026-11-28 — §7 (stateless review): the identifier rule also refuses a tool calling a door's function
   and a tool calling `storelib.produce` without a `record` argument; `storelib.client`/`connect` refuse a
   process on a store the toolkit does not name; §5's `tool_config.yaml` line names `stores:`.
+- 2026-11-29 — `envs/xspec/` re-locked for HEASoft 6.37.1's PyXspec (Python 3.14.7, numpy 2.5.5,
+  astropy 8.0.3, scipy 1.18.1, matplotlib 3.11.2, `ixpeobssim` 33.2.1 by pip), solved with
+  `env_build.solve` and pinned with `pin_wheels`; the 6.34 machine is retired.

@@ -41,7 +41,7 @@ Joint_data_ana/
 
 | Dependency | Version tested | Purpose |
 |---|---|---|
-| [HEASoft](https://heasarc.gsfc.nasa.gov/lheasoft/) | 6.34 | XSPEC, `nicerl2`/`nicerl3-spect`, `nuproducts`, `ftgrouppha` |
+| [HEASoft](https://heasarc.gsfc.nasa.gov/lheasoft/) | 6.37.1 | XSPEC, `nicerl2`/`nicerl3-spect`, `nuproducts`, `ftgrouppha` |
 | [CALDB](https://heasarc.gsfc.nasa.gov/docs/heasarc/caldb/) | current | Calibration files for NICER, NuSTAR, IXPE |
 | Python | >= 3.10 | Type hint syntax (`X | None`, `tuple[...]`) |
 | [ixpeobssim](https://ixpeobssim.readthedocs.io/) | latest | IXPE pipeline (`xpselect`, `xpbin`), IRFs, polarization cubes |
@@ -54,13 +54,10 @@ Joint_data_ana/
 Source the HEASoft and CALDB environment before launching Python/Jupyter:
 
 ```bash
-# HEASoft
-export HEADAS=/opt/heasoft/heasoft-6.34/x86_64-pc-linux-gnu-libc2.34
+# HEASoft (HEASARC's conda build: HEADAS is the heasoft/ folder inside its conda prefix)
+conda activate /path/to/heasoft-prefix
+export HEADAS=/path/to/heasoft-prefix/heasoft
 . "$HEADAS/headas-init.sh"
-
-# Conda (or your preferred Python env)
-source /opt/Anaconda/anaconda3/bin/activate
-conda activate astropy_env
 
 # CALDB
 export CALDB=/path/to/CALDB
