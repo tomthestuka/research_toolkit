@@ -8,8 +8,10 @@ human-half in `lib/`.
 
 Given `(obsid, mission)`, download the observation from the HEASARC archive and store it, through
 [`storelib`](../storelib/README.md), as the product `raw/<obsid>/<short hash>/` in the mission's bucket
-of the store the process's keys reach (`storelib.store_name()`, `TOOLKIT_STORE`): every file of the ObsID folder at its path in that folder (`event_l2/...`,
-`xti/event_cl/...`), beside the product's `recipe.json`. The result names the product's record, which
+of the store the process's keys reach (`storelib.store_name()`, `TOOLKIT_STORE`): the ObsID folder's files at their paths in that folder (`event_l2/...`,
+`xti/event_cl/...`), beside the product's `recipe.json`. For IXPE only what a level-2 analysis reads is
+fetched and stored (`event_l2/`, `auxil/`, a README, the `hk/` attitude files; below); for NICER and
+NuSTAR the whole ObsID folder. The result names the product's record, which
 the analysis tools take, and the record of its level-2 event.
 
 ## Architecture
@@ -20,7 +22,9 @@ paths. This matters because, e.g., the NICER archive path component is the *obse
 every line — no guessing").
 
 - **`lib/heasarc.py`** — the **mission-agnostic engine** (`resolve` → `archive_path` → `archive_state`
-  → `download_obsid` = `download` + `gunzip_tree`) plus the **`MissionProfile` registry** (`MISSIONS`).
+  → `download_obsid` = `download` + `gunzip_tree`, or, for a profile naming `fetch` patterns, `select`
+  (the archive's folder index) + one `download` per archive folder of file links) plus the
+  **`MissionProfile` registry** (`MISSIONS`).
   astroquery is imported lazily (`_heasarc()`) so the module loads without it and tests inject a fake.
 - **`lib/heasarc_help.py`** — `acquire(...)`, the abstracted human/LLM entry; wires the engine to
   `storelib.produce`.
@@ -52,6 +56,25 @@ Facts the live runs pinned down (don't "fix" them back):
   refused. Every astroquery host unpacks an observation as `<location>/<obsid>/`; `download_obsid`
   moves that folder's contents up into the production's temporary folder, so the stored paths are the
   ObsID folder's own.
+- **IXPE fetches only what a level-2 analysis reads** (user ruling 2026-11-29, "L2 only";
+  `heasarc.IXPE_FETCH`): `event_l2/*` (all three detector units), `auxil/*`, `README*`/`readme*` at the
+  ObsID folder's top, and `hk/*_det[123]_att_*.fits*`, the Level-1 attitude files `ixpecalcarf` takes as
+  `attfiles` (HEASoft help `ixpecalcarf.py`). Nothing from `event_l1/` and no other `hk/` file. For
+  01002901 that is 2.79 GiB stored (event_l2 0.86, attitude 1.89, auxil 0.04; no README) of the
+  34.0 GiB the whole folder held, and ~1.5 GB transferred of 9.15 GB (compressed). Each detector unit's
+  attitude file is needed (`heasarc.IXPE_NEED`): an ObsID folder lacking one fails before any transfer.
+  - **The listing** is the archive's HTTPS folder index in Apache's simple-list form (`<folder>/?F=0`,
+    [mod_autoindex](https://httpd.apache.org/docs/2.4/mod/mod_autoindex.html#query); checked
+    2026-11-29), read with the standard library (`heasarc.list_folder`, `heasarc._get` the test seam)
+    whatever the download host; only folders a pattern can reach are listed (`select`). A pattern
+    matches segment by segment (`heasarc.matches`: `event_l2/*` never matches `event_l2/sub/x`).
+  - **The download** is astroquery's `download_data` over a links table naming each file in every host
+    column the ObsID's link has (`access_url`, `sciserver`, `aws`, each the ObsID folder's value plus
+    the file's path), one call per archive folder into a folder of its own. Hosts land a file link
+    differently: the HEASARC tar under `<obsid>/<path>` (checked 2026-11-29), S3 and SciServer at the
+    file's name (astroquery 0.4.11 `_download_s3`, `_copy_sciserver`); each file is found by its name in
+    its folder's download and must arrive exactly once. Both the `heasarc` and `aws` hosts were run on
+    01002901's small files on 2026-11-29.
 
 ## Interfaces / Usage
 
@@ -68,8 +91,10 @@ acquire("03005801", "ixpe", timeout_s=3600)   # large/slow IXPE transfers
 ```
 
 Signature: `acquire(obsid, mission, *, host=None, chatter=False, timeout_s=1800.0)`. The process holds
-the unit's store keys (the runtime sets them); `TOOL`, `ALGORITHM_VERSION` (`"1"`), `KIND` (`"raw"`)
-are the recipe's names.
+the unit's store keys (the runtime sets them); `TOOL`, `ALGORITHM_VERSION` (`"2"`: an IXPE download
+stores the level-2 selection), `KIND` (`"raw"`) are the recipe's names. The version is the tool's, so
+the bump makes a new recipe for every mission: a NICER or NuSTAR observation stored under `"1"` is
+downloaded once more (the same files).
 
 - **One download per archive state.** The recipe's settings are the mission and the master-table row's
   `processing_date`, `software_version`, `caldb_version` (the archive replaces files in place when it
@@ -102,11 +127,11 @@ are the recipe's names.
 
 Shipped missions and the level-2 representative each checks (a path below the ObsID folder):
 
-| mission (HEASARC's folder = bucket) | master table | level-2 file |
-|---|---|---|
-| ixpe | `ixmaster` | `event_l2/ixpe<obsid>_det1_evt2_v0N.fits` |
-| nicer | `nicermastr` | `xti/event_cl/*mpu7_cl.evt` |
-| nustar | `numaster` | `event_cl/nu<obsid>A01_cl.evt` |
+| mission (HEASARC's folder = bucket) | master table | level-2 file | fetched |
+|---|---|---|---|
+| ixpe | `ixmaster` | `event_l2/ixpe<obsid>_det1_evt2_v0N.fits` | `IXPE_FETCH` (needs `IXPE_NEED`) |
+| nicer | `nicermastr` | `xti/event_cl/*mpu7_cl.evt` | the whole ObsID folder |
+| nustar | `numaster` | `event_cl/nu<obsid>A01_cl.evt` | the whole ObsID folder |
 
 ## Adding a mission
 
@@ -120,7 +145,8 @@ The engine is mission-agnostic: the mission folder comes from HEASARC's own link
    `FTP/<name>/` folder, and the store bucket): the master `catalog` name and a
    `level2(paths, obsid) -> path` deriver that picks the representative cleaned-event file among the
    ObsID folder's relative paths (grounded in that mission's archive layout docs) and **raises if
-   absent**.
+   absent**. Optionally `fetch`, the patterns of the paths to fetch (empty: the whole folder), and
+   `need`, the patterns each of which must match a fetched file.
 3. The mission in the manifest (`heasarc_utils/skills/__init__.py`: the `mission` enum and the
    description's mission list), a bucket of that name in the store, and readers for its data where a
    toolkit analyses it.
@@ -144,9 +170,13 @@ MAXI is on HEASARC (`maximaster`), but `locate_data` returns no link for its row
 python3 -m pytest heasarc_utils/tests/
 ```
 Offline: a fake `Heasarc` (injected via the `_heasarc` seam) answers the master-table row and
-creates the expected gzipped files, so the resolve/gunzip/store/reuse/reprocessing/encryption paths run
+creates the expected gzipped files (a link to the ObsID folder lands them all, a file link its file, in
+the HEASARC tar's layout or flat as S3 and SciServer land it), and a fake folder index (the `_get` seam)
+lists them as HEASARC's index does, so the resolve/gunzip/store/reuse/reprocessing/encryption paths run
 without network or astroquery, against a throwaway store (the root conftest's `store` fixture; skipped
-with its reason without one). The download layout, the `query_tap` resolve path, and
+with its reason without one). The IXPE selection is tested on 01002901's own file names: what is
+requested and stored, a missing attitude file, a listed file that never arrives or lands twice; NICER and NuSTAR still
+take the whole folder. One `live` test lists 01002901's selection from the real archive (no download). The download layout, the `query_tap` resolve path, and
 gzip handling were pinned by a live NICER `acquire` run on 2026-06-17 (see
 `logs/dev/live_acquire_nicer.md`).
 
@@ -219,3 +249,12 @@ gzip handling were pinned by a live NICER `acquire` run on 2026-06-17 (see
   not compared. Fixture events are FITS headers stating the row's versions.
 - 2026-11-28 — The manifest declares `returns` (auto_research value boxes, row 2; roles above); the
   store tests check that every key `acquire` returns has a declared role.
+- 2026-11-29 — **IXPE stores only what a level-2 analysis reads** (user ruling "L2 only"): `event_l2/`,
+  `auxil/`, a README, and the `hk/` attitude files `*_det{1,2,3}_att_*` (ixpecalcarf's `attfiles`),
+  each downloaded by its own link from the archive's folder index (`heasarc.select`, `list_folder`,
+  `matches`; `MissionProfile.fetch`/`need`, `IXPE_FETCH`/`IXPE_NEED`); an ObsID folder lacking a detector
+  unit's attitude file fails before any transfer. 01002901: 2.79 GiB stored of 34.0. NICER and NuSTAR
+  unchanged (whole folder). `ALGORITHM_VERSION` and the manifest's `algorithm_version` "2"; manifest
+  text names what is stored; `returns` unchanged (same keys). Tests: the selection on 01002901's names
+  for both host layouts, a missing attitude file, an undelivered file, whole-folder missions, the index
+  parse, and a `live` listing of 01002901.

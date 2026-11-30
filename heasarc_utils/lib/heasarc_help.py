@@ -26,8 +26,9 @@ __all__ = ["acquire", "TOOL", "ALGORITHM_VERSION", "KIND"]
 
 #: The manifest key of the tool this function backs: the recipe names it.
 TOOL = "research_toolkit.heasarc_utils.acquire"
-#: Bumped whenever what a download stores changes (the manifest's ``algorithm_version``).
-ALGORITHM_VERSION = "1"
+#: Bumped whenever what a download stores changes (the manifest's ``algorithm_version``): "2" stores of an
+#: IXPE observation only what a level-2 analysis reads (``heasarc.IXPE_FETCH``).
+ALGORITHM_VERSION = "2"
 #: The product kind of an archive download.
 KIND = "raw"
 #: How long a download may hold its claim (seconds): above the tool's call timeout ceiling (6 h).
@@ -43,8 +44,10 @@ def acquire(obsid: str, mission: str, *, host: str | None = None, chatter: bool 
     ``raw/<obsid>/<short hash>/`` in the mission's bucket of the store the process's keys reach (``storelib.store_name``):
     downloaded (astroquery only — no fallback) into a temporary folder in the working folder,
     gunzipped, checked to hold the representative level-2 event, and uploaded file by file with the
-    ObsID folder's own layout (``event_l2/...``). When the store already holds this recipe, nothing is
-    downloaded.
+    ObsID folder's own layout (``event_l2/...``). A mission whose profile names ``fetch`` patterns gets
+    only the files matching them (IXPE: ``event_l2/``, ``auxil/``, a README, the ``hk/`` attitude files;
+    ``heasarc.IXPE_FETCH``); the others get the whole ObsID folder. When the store already holds this
+    recipe, nothing is downloaded.
 
     Parameters
     ----------
@@ -72,8 +75,9 @@ def acquire(obsid: str, mission: str, *, host: str | None = None, chatter: bool 
     Raises
     ------
     heasarc.HeasarcError
-        Unknown mission, ObsID not found, an archive folder other than the mission's, or a download
-        that does not yield the expected level-2 file. Nothing is stored on failure (the claim is
+        Unknown mission, ObsID not found, an archive folder other than the mission's, an archive
+        folder lacking a file the mission's profile needs (IXPE: each detector's attitude file), or a
+        download that does not yield the expected level-2 file. Nothing is stored on failure (the claim is
         given up with the reason).
     storelib.StoreError
         The store refused, or this process holds no store keys; ``storelib.ProductBusy`` while another
@@ -97,7 +101,8 @@ def acquire(obsid: str, mission: str, *, host: str | None = None, chatter: bool 
                 "public": public}
 
     def make(work):
-        paths = heasarc.download_obsid(links, obsid, str(work), host=host, timeout_s=timeout_s)
+        paths = heasarc.download_obsid(links, obsid, str(work), fetch=profile.fetch, need=profile.need, host=host,
+                                       timeout_s=timeout_s)
         level2 = profile.level2(paths, obsid)  # raises when the download holds no level-2 event
         if not heasarc.is_locked(level2):
             # The recipe names the row's processing; the bytes must be that processing.

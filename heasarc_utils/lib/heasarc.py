@@ -4,9 +4,9 @@ The download mechanics are **mission-agnostic**: given a HEASARC master-table na
 ``astroquery.heasarc`` resolves an ObsID to its archive location and downloads it, for any mission.
 The archive's own link names the mission folder and tree (``.../FTP/ixpe/data/obs/01/01002901/``);
 astroquery unpacks an observation as ``<location>/<obsid>/``. The only per-mission knowledge — the
-master-table name and which file is the representative level-2 event — lives in the
-``MissionProfile`` registry (``MISSIONS``, keyed by HEASARC's name for the mission), the single
-extension point here.
+master-table name, which file is the representative level-2 event, and which files of the ObsID
+folder a download fetches — lives in the ``MissionProfile`` registry (``MISSIONS``, keyed by
+HEASARC's name for the mission), the single extension point here.
 
 The master-table row also states the observation's processing (``processing_date``,
 ``software_version``, ``caldb_version``) and when it becomes public (``public_date``), columns all
@@ -31,8 +31,11 @@ import os
 import posixpath
 import re
 import shutil
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from typing import Callable
 
 #: Encryption wrapper a file may arrive in: HEASARC serves an observation still inside its
@@ -41,7 +44,7 @@ LOCK_SUFFIX = ".gpg"
 
 __all__ = ["HeasarcError", "MissionProfile", "MISSIONS", "LOCK_SUFFIX", "split_lock", "is_locked",
            "profile", "resolve", "archive_state", "file_state", "state_mismatch", "archive_path", "download", "download_obsid",
-           "gunzip_tree", "discover_master", "mjd_now"]
+           "gunzip_tree", "discover_master", "mjd_now", "matches", "list_folder", "select"]
 
 
 def split_lock(name: str) -> tuple[str, bool]:
@@ -224,9 +227,16 @@ def discover_master(mission: str):
 # --------------------------------------------------------------------------- #
 @dataclass(frozen=True)
 class MissionProfile:
-    """A mission's acquire knowledge: master table + level-2 representative."""
+    """A mission's acquire knowledge: master table, level-2 representative, and what a download fetches.
+
+    ``fetch`` holds glob patterns (:func:`matches`) of the paths below the ObsID folder a download
+    fetches; empty, the whole folder is fetched. ``need`` holds patterns each of which must match a
+    fetched file, else the download fails before any transfer (so a needed file is never silently
+    missing)."""
     catalog: str                                  # HEASARC master-table name
     level2: Callable[[list[str], str], str]       # (paths below the ObsID folder, obsid) -> one of them
+    fetch: tuple[str, ...] = ()
+    need: tuple[str, ...] = ()
 
 
 def _pick(matches: list[str]) -> str | None:
@@ -286,8 +296,17 @@ def _nustar_level2(paths: list[str], obsid: str) -> str:
 #: representative here. Chandra (``chanmaster``) and MAXI (``maximaster``) are on HEASARC; MAXI's
 #: master table returns no ``locate_data`` link for its rows (checked 2026-11-04), so it needs a locator
 #: of its own before this engine can fetch it.
+#: What an IXPE level-2 analysis reads (user ruling 2026-11-29, "L2 only"): the level-2 events of the
+#: three detector units, the auxiliary files, the observation's README when it has one, and the Level-1
+#: attitude files ``ixpecalcarf`` takes as ``attfiles`` (HEASoft help ``ixpecalcarf.py``: "Full path name
+#: of an input Level 1 attitude file"; HEASARC keeps them as ``hk/ixpe<obsid>_det<n>_att_v<NN>.fits.gz``,
+#: checked 2026-11-29 on 01002901). Nothing from ``event_l1/`` (29 GiB of 35 for 01002901) and no other
+#: ``hk/`` file is fetched. The trailing ``*`` keeps each pattern tolerant of ``.gz`` and ``.gpg``.
+IXPE_FETCH = ("event_l2/*", "auxil/*", "README*", "readme*", "hk/*_det[123]_att_*.fits*")
+IXPE_NEED = ("hk/*_det1_att_*.fits*", "hk/*_det2_att_*.fits*", "hk/*_det3_att_*.fits*")
+
 MISSIONS: dict[str, MissionProfile] = {
-    "ixpe": MissionProfile(catalog="ixmaster", level2=_ixpe_level2),
+    "ixpe": MissionProfile(catalog="ixmaster", level2=_ixpe_level2, fetch=IXPE_FETCH, need=IXPE_NEED),
     "nicer": MissionProfile(catalog="nicermastr", level2=_nicer_level2),
     "nustar": MissionProfile(catalog="numaster", level2=_nustar_level2),
 }
@@ -340,21 +359,129 @@ def state_mismatch(state: dict, path: str) -> str | None:
     return "; ".join(problems) or None
 
 
-def download_obsid(links, obsid: str, folder: str, *, host: str | None = None,
+def matches(path: str, pattern: str) -> bool:
+    """Whether the posix ``path`` matches the glob ``pattern`` segment by segment: as many segments, each
+    matching its own (``fnmatch``, case-sensitive), so ``event_l2/*`` matches ``event_l2/x.fits`` and not
+    ``event_l2/sub/x.fits``."""
+    parts, wanted = path.split("/"), pattern.split("/")
+    return len(parts) == len(wanted) and all(fnmatch.fnmatchcase(a, b) for a, b in zip(parts, wanted))
+
+
+def _reaches(folder: str, pattern: str) -> bool:
+    """Whether a path below ``folder`` can match ``pattern``: the pattern is deeper and its leading
+    segments match the folder's."""
+    parts, wanted = folder.split("/"), pattern.split("/")
+    return len(wanted) > len(parts) and all(fnmatch.fnmatchcase(a, b) for a, b in zip(parts, wanted))
+
+
+def _get(url: str, timeout_s: float) -> str:
+    """The text of the page at ``url`` (the test seam for the archive's folder index)."""
+    with urllib.request.urlopen(url, timeout=timeout_s) as answer:
+        return answer.read().decode(answer.headers.get_content_charset() or "latin-1")
+
+
+class _Links(HTMLParser):
+    """Collects the ``href`` of every ``<a>`` of a page."""
+
+    def __init__(self):
+        super().__init__()
+        self.hrefs: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "a":
+            self.hrefs += [v for k, v in attrs if k == "href" and v]
+
+
+def list_folder(url: str, timeout_s: float = 1800.0) -> tuple[list[str], list[str]]:
+    """``(files, folders)`` directly in the archive folder ``url`` names, read from its HTTPS index in
+    Apache's simple-list form (``?F=0``, mod_autoindex: https://httpd.apache.org/docs/2.4/mod/mod_autoindex.html#query;
+    HEASARC's ``FTP/`` area answers so, checked 2026-11-29). Only relative links naming an entry count
+    (the parent link is absolute, the sort links start with ``?``); a folder's link ends in ``/``."""
+    page = _Links()
+    page.feed(_get(url.rstrip("/") + "/?F=0", timeout_s))
+    names = [urllib.parse.unquote(h) for h in page.hrefs
+             if not h.startswith(("/", "?", "#", ".")) and "://" not in h]
+    files = sorted({n for n in names if "/" not in n})
+    folders = sorted({n[:-1] for n in names if n.endswith("/") and "/" not in n[:-1]})
+    return files, folders
+
+
+def select(url: str, patterns, timeout_s: float = 1800.0, _below: str = "") -> list[str]:
+    """The paths below the archive folder ``url`` names that match one of ``patterns``
+    (:func:`matches`), relative to it and sorted; only folders a pattern can reach are listed."""
+    files, folders = list_folder(url.rstrip("/") + "/" + _below, timeout_s)
+    out = [_below + f for f in files if any(matches(_below + f, p) for p in patterns)]
+    for name in folders:
+        if any(_reaches(_below + name, p) for p in patterns):
+            out += select(url, patterns, timeout_s, _below + name + "/")
+    return sorted(out)
+
+
+def _file_links(links, rels: list[str]):
+    """A links table naming the files ``rels`` below the ObsID folder ``links`` names, in each host's
+    column ``links`` has (``access_url``, ``sciserver``, ``aws``: locate_data derives the latter two from
+    the first, each ending in the ObsID folder's ``/``)."""
+    from astropy.table import Table  # the archive environment holds it; imported where it is used
+
+    columns = [c for c in ("access_url", "sciserver", "aws") if c in getattr(links, "colnames", links)]
+    table = {c: [str(links[c][0]).rstrip("/") + "/" + rel for rel in rels] for c in columns}
+    table["error_message"] = [""] * len(rels)
+    return Table(table)
+
+
+def _fetch(links, rels: list[str], folder: str, *, host: str | None, timeout_s: float) -> None:
+    """Download the files ``rels`` (paths below the ObsID folder) into ``folder`` at those paths. One
+    astroquery call per archive folder, into a folder of its own: hosts land a file link differently
+    (the HEASARC tar under ``<obsid>/<path>``, checked 2026-11-29; S3 and SciServer at the file's name,
+    astroquery 0.4.11's ``_download_s3``/``_copy_sciserver``), so each file is found by its name in its
+    folder's download and must be there exactly once."""
+    groups: dict[str, list[str]] = {}
+    for rel in rels:
+        groups.setdefault(posixpath.dirname(rel), []).append(rel)
+    for k, (parent, group) in enumerate(sorted(groups.items())):
+        location = os.path.join(folder, ".download", str(k))
+        download(_file_links(links, group), location, host=host, timeout_s=timeout_s)
+        landed: dict[str, list[str]] = {}
+        for here, _dirs, files in os.walk(location):
+            for name in files:
+                landed.setdefault(name, []).append(os.path.join(here, name))
+        for rel in group:
+            found = landed.get(posixpath.basename(rel), [])
+            if len(found) != 1:
+                raise HeasarcError(f"the download of {rel} yielded {len(found)} files of that name")
+            os.makedirs(os.path.join(folder, parent), exist_ok=True)
+            os.replace(found[0], os.path.join(folder, rel))
+    shutil.rmtree(os.path.join(folder, ".download"), ignore_errors=True)
+
+
+def download_obsid(links, obsid: str, folder: str, *, fetch=(), need=(), host: str | None = None,
                    timeout_s: float = 1800.0) -> list[str]:
     """Download the ObsID ``links`` name into ``folder`` and return the paths of its files, relative to
-    ``folder`` and in posix form. astroquery unpacks to ``<location>/<obsid>/``; the ObsID folder's
-    contents are moved up into ``folder`` (everything else the download left is removed), and
-    gunzipped (:func:`gunzip_tree`). Raises :class:`HeasarcError` when the download yields no ObsID
-    folder."""
-    location = os.path.join(folder, ".download")
-    download(links, location, host=host, timeout_s=timeout_s)
-    obs_dir = os.path.join(location, str(obsid))
-    if not os.path.isdir(obs_dir):
-        raise HeasarcError(f"the download produced no folder {obsid}/ for ObsID {obsid!r}")
-    for name in os.listdir(obs_dir):
-        os.replace(os.path.join(obs_dir, name), os.path.join(folder, name))
-    shutil.rmtree(location)
+    ``folder`` and in posix form, gunzipped (:func:`gunzip_tree`).
+
+    With no ``fetch`` patterns the whole ObsID folder is downloaded: astroquery unpacks it to
+    ``<location>/<obsid>/``, whose contents are moved up into ``folder`` (everything else the download
+    left is removed). With ``fetch`` patterns only the archive's files matching one of them
+    (:func:`select`, from the archive's folder index) are downloaded, each at its path; a ``need``
+    pattern no such file matches fails before any transfer. Raises :class:`HeasarcError` when the
+    download yields no ObsID folder, a needed file is absent, or a file does not arrive."""
+    if fetch:
+        url = str(links["access_url"][0])
+        rels = select(url, fetch, timeout_s)
+        missing = [p for p in need if not any(matches(r, p) for r in rels)]
+        if missing:
+            raise HeasarcError(f"the archive's ObsID folder {obsid}/ holds no file matching {missing}, which "
+                               "an analysis of this mission needs; nothing is downloaded")
+        _fetch(links, rels, folder, host=host, timeout_s=timeout_s)
+    else:
+        location = os.path.join(folder, ".download")
+        download(links, location, host=host, timeout_s=timeout_s)
+        obs_dir = os.path.join(location, str(obsid))
+        if not os.path.isdir(obs_dir):
+            raise HeasarcError(f"the download produced no folder {obsid}/ for ObsID {obsid!r}")
+        for name in os.listdir(obs_dir):
+            os.replace(os.path.join(obs_dir, name), os.path.join(folder, name))
+        shutil.rmtree(location)
     gunzip_tree(folder)
     out = []
     for here, _dirs, files in os.walk(folder):
