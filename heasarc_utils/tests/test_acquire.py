@@ -175,14 +175,23 @@ def archive(store, tmp_path, monkeypatch):
         cls, index = _fake(mission, obsid, **fake)
         monkeypatch.setattr(heasarc, "_heasarc", lambda: cls)
         monkeypatch.setattr(heasarc, "_get", index)
+    install.date = date
     return install
 
 
 def _products():
-    """The catalog's product rows of kind raw, oldest first."""
+    """The catalog's product rows of kind raw (every test's: for counting what a test added)."""
     with storelib.connect() as conn:
-        return conn.execute("SELECT state, reason, recipe FROM catalog.product WHERE kind = 'raw' "
-                            "ORDER BY claimed_at").fetchall()
+        return conn.execute("SELECT state, reason, recipe FROM catalog.product WHERE kind = 'raw'").fetchall()
+
+
+def _own_product(archive):
+    """The one raw product this test's acquire claimed: the product whose recipe names the processing date
+    the ``archive`` fixture gave this test alone. Found by that tag, never by claim time: the host's wall
+    clock can step backwards under load, so the newest claim time need not be the latest claim."""
+    mine = [row for row in _products() if row[2]["settings"].get("processing_date") == archive.date]
+    assert len(mine) == 1, f"{len(mine)} products carry this test's processing date {archive.date}"
+    return mine[0]
 
 
 @pytest.mark.parametrize("mission", ["ixpe", "nicer", "nustar"])
@@ -232,7 +241,7 @@ def test_a_download_without_its_level2_event_stores_nothing_and_says_why(archive
     archive("nicer", OBSID["nicer"], files=["auxil/other.txt"])
     with pytest.raises(heasarc.HeasarcError, match="NICER level-2 cleaned event"):
         acquire(OBSID["nicer"], "nicer")
-    state, reason, _ = _products()[-1]
+    state, reason, _ = _own_product(archive)
     assert state == "failed" and "NICER level-2 cleaned event" in reason
 
 
@@ -245,7 +254,7 @@ def test_a_download_older_than_the_processing_its_row_names_stores_nothing(archi
         acquire(obsid, "ixpe")
     assert "Hea_10Mar2022_V6.30_IXPE_21JUNE2022_1.5" in str(raised.value) and SOFTVER in str(raised.value)
     assert "lags its catalog" in str(raised.value)
-    state, reason, recipe = _products()[-1]
+    state, reason, recipe = _own_product(archive)
     assert state == "failed" and "lags its catalog" in reason and recipe["settings"]["software_version"] == SOFTVER
     with storelib.connect() as conn:
         assert conn.execute("SELECT count(*) FROM catalog.object o JOIN catalog.product p USING (recipe_hash) "
@@ -358,7 +367,7 @@ def test_a_public_observation_still_served_encrypted_stores_nothing(archive):
             public_date=heasarc.mjd_now() - 3)
     with pytest.raises(heasarc.HeasarcError, match="still serves it GPG-encrypted"):
         acquire(obsid, "ixpe")
-    state, reason, recipe = _products()[-1]
+    state, reason, recipe = _own_product(archive)
     assert state == "failed" and recipe["subject"] == obsid and "GPG-encrypted" in reason
 
 
@@ -454,7 +463,7 @@ def test_an_ixpe_observation_lacking_a_detectors_file_downloads_nothing(archive,
     with pytest.raises(heasarc.HeasarcError, match=absent):
         acquire(obsid, "ixpe")
     assert requested == []
-    state, reason, _ = _products()[-1]
+    state, reason, _ = _own_product(archive)
     assert state == "failed" and absent in reason
 
 
@@ -463,14 +472,14 @@ def test_a_listed_file_the_download_does_not_deliver_stores_nothing(archive):
     archive("ixpe", obsid, files=IXPE_ARCHIVE, lost=("auxil/tape.cat",))
     with pytest.raises(heasarc.HeasarcError, match="auxil/tape.cat yielded 0 files"):
         acquire(obsid, "ixpe")
-    assert _products()[-1][0] == "failed"
+    assert _own_product(archive)[0] == "failed"
 
 
 def test_a_file_landing_twice_in_its_download_stores_nothing(archive):
     archive("ixpe", OBSID["ixpe"], files=IXPE_ARCHIVE, flat="both")
     with pytest.raises(heasarc.HeasarcError, match="yielded 2 files of that name"):
         acquire(OBSID["ixpe"], "ixpe")
-    assert _products()[-1][0] == "failed"
+    assert _own_product(archive)[0] == "failed"
 
 
 @pytest.mark.parametrize("mission", ["nicer", "nustar"])
