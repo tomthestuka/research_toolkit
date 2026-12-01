@@ -124,3 +124,55 @@ def test_nicer_spect_refuses_a_product_holding_no_cleaned_events_before_running(
     with pytest.raises(ValueError, match=f"{spect['key']} holds no cleaned event file"):
         NICER.nicer_spect(spect, staged=str(tmp_path / "in"))
     assert len(nicerl3_spect()) == 1
+
+
+#: NICER 6643010101 (Cyg X-1, 2023-05): its cleaned events and filter file, the data set's files.
+REAL = "6643010101"
+
+
+@pytest.mark.slow
+@pytest.mark.data("nicer_6643010101")
+def test_nicer_spect_and_load_data_fit_a_real_observation_with_the_scorpeon_model(seed, store, tmp_path,
+                                                                                  monkeypatch, capfd):
+    """The real nicerl3-spect on NICER 6643010101's cleaned events, its product loaded by load_data with the
+    SCORPEON background model (XSPEC sources 98 and 99, the thread's low-energy freezes for 1-10 keV) and
+    fitted with the source model: the background models evaluate (their apec plasma among them) and their
+    free parameters are reported beside the source's."""
+    from xspec import AllData, AllModels, Fit, Model
+
+    from xspec_utils.lib import xspec_help
+
+    monkeypatch.chdir(tmp_path)
+    raw = seed(data="nicer_6643010101", paths=[f"xti/event_cl/ni{REAL}_0mpu7_cl.evt", f"auxil/ni{REAL}.mkf"],
+               bucket="nicer")["record"]
+    made = NICER.nicer_spect(raw)
+    assert made["obsid"] == REAL and f"xti/event_cl/ni{REAL}mpu7_bg.py" in made["files"], made
+    assert "EXPOSURE: 4746.5" in made["stdout"]
+
+    AllData.clear()
+    AllModels.clear()
+    capfd.readouterr()
+    indices = xspec_help.load_data({"NICER": [REAL], "STATE": "test"}, nicer=[made["record"]])
+    assert indices["NICER"] == {REAL: {"mpu7": [1]}}
+    assert dict(AllModels.sources) == {98: "sky", 99: "nxb"}
+    sky, nxb = AllModels(1, "sky"), AllModels(1, "nxb")
+    frozen = {name: getattr(getattr(model, comp), param).frozen for name, model, comp, param in (
+        ("noise", nxb, nxb.componentNames[1], "norm"), ("lhb_em", sky, sky.componentNames[0], "lhb_em"),
+        ("gal_nh", sky, sky.componentNames[0], "gal_nh"), ("halo_em", sky, sky.componentNames[0], "halo_em"))}
+    assert frozen == {"noise": True, "lhb_em": True, "gal_nh": True, "halo_em": True}, "1 keV and below ignored"
+
+    Model("tbabs*(diskbb+nthcomp)")
+    m = AllModels(1)
+    m.TBabs.nH, m.diskbb.Tin, m.diskbb.norm, m.nthComp.Gamma, m.nthComp.norm = 0.7, 0.5, 1e4, 2.3, 5
+    m.nthComp.kT_e.frozen = True
+    Fit.statMethod = "pgstat"
+    Fit.nIterations = 100
+    Fit.perform()
+    printed = capfd.readouterr()
+    assert "Cannot find any APEC files" not in printed.out + printed.err, "the sky model's apec has its data"
+    free = xspec_help.free_parameters()["model"]["1"]
+    assert "nxb:" + nxb.componentNames[0] + ".cor_norm" in free and "nthComp.Gamma" in free
+    assert free["nthComp.Gamma"]["sigma"] > 0, "the source model is fitted"
+    xspec_help.check_mark(indices)
+    AllData.clear()
+    AllModels.clear()
