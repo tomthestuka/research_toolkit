@@ -587,7 +587,7 @@ fittable XSPEC background model (the recommended form), or a static background f
 **Where the products are** (user ruling 2026-11-30: the archive's layout and the threads', not a
 hand-built one). `nicerl3-spect` writes every output beside the cleaned events, `<obsid>/xti/event_cl/`
 by default, named after `ni<obsid>`: `mpu7_sr.pha`, `mpu7.rmf`, `mpu7.arf`, `mpu7_sk.arf` (sky ARF),
-`mpu7_bk.rmf` (background RMF), and `mpu7_bg.py` (the SCORPEON model, `bkgformat=script outlang=python`)
+`mpu7_bg.rmf` (background RMF; the online help says `_bk`, the installed parameter file and the SCORPEON thread `_bg`), and `mpu7_bg.py` (the SCORPEON model, `bkgformat=script outlang=python`)
 or `mpu7_bg.pha` (`bkgformat=file`). The archive keeps its own `nicerl3-spect` products, when it has
 them, in `xti/products/` under the same names (6643010101: a static SCORPEON v22 background file;
 4690010101 has none).

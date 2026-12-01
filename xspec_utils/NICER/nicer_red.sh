@@ -7,7 +7,7 @@
 #   nohup ./nicer_red.sh > nicer_red.out 2>&1 &
 #
 # nicerl3-spect writes its outputs beside the cleaned events, <obsid>/xti/event_cl/ (its help): the
-# spectrum ni<obsid>mpu7_sr.pha, ni<obsid>mpu7.rmf/.arf, the sky ARF _sk.arf, the background RMF _bk.rmf,
+# spectrum ni<obsid>mpu7_sr.pha, ni<obsid>mpu7.rmf/.arf, the sky ARF _sk.arf, the background RMF _bg.rmf,
 # the SCORPEON background model as a PyXspec script _bg.py (bkgformat=script outlang=python) and a load
 # script _load.py. The scripts name the files <obsid>/xti/event_cl/..., so load them in XSPEC from this
 # folder (NICER thread "Using SCORPEON Models in XSPEC"). For a static background spectrum (_bg.pha) instead,

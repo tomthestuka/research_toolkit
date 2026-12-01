@@ -6,7 +6,9 @@ beside the cleaned event file, ``$INDIR/xti/event_cl/`` by default ("By default,
 in the same directory as the cleaned events"; its example: "The output products will be placed in
 1234567890/xti/event_cl"), each named after the cleaned event's root ``ni<obsid>`` (``$INROOT``):
 ``ni<obsid>mpu7_sr.pha`` (``phafile``), ``ni<obsid>mpu7.rmf`` (``rmffile``), ``ni<obsid>mpu7.arf``
-(``arffile``), ``ni<obsid>mpu7_sk.arf`` (``skyarffile``), ``ni<obsid>mpu7_bk.rmf`` (``bkgrmffile``) and
+(``arffile``), ``ni<obsid>mpu7_sk.arf`` (``skyarffile``), ``ni<obsid>mpu7_bg.rmf`` (``bkgrmffile``: the
+installed parameter file's default ``$INROOTmpu7_bg$SUFFIX.rmf``, as the SCORPEON thread lists it; the online
+help's ``_bk`` is not what HEASoft 6.37.1 writes) and
 the background: ``ni<obsid>mpu7_bg.pha`` (``bkgfile``, ``bkgformat=file``) or the SCORPEON model script
 ``ni<obsid>mpu7_bg.py`` (``bkgscript``, ``bkgformat=script outlang=python``). The archive keeps its own
 ``nicerl3-spect`` products of an observation, when it has them, in ``xti/products/`` under the same names
@@ -56,7 +58,7 @@ def names(obs: str) -> dict:
     """The default names ``nicerl3-spect`` gives its outputs for ObsID ``obs`` (``$INROOT`` = ``ni<obs>``)."""
     root = f"ni{obs}mpu7"
     return {"pha": f"{root}_sr.pha", "rmf": f"{root}.rmf", "arf": f"{root}.arf", "sky_arf": f"{root}_sk.arf",
-            "bkg_rmf": f"{root}_bk.rmf", "bkg_file": f"{root}_bg.pha", "bkg_script": f"{root}_bg.py"}
+            "bkg_rmf": f"{root}_bg.rmf", "bkg_file": f"{root}_bg.pha", "bkg_script": f"{root}_bg.py"}
 
 
 def products(obs: str, obs_dir: str) -> dict:
@@ -138,7 +140,7 @@ def nicer_spect(raw: dict, staged: str | None = None) -> dict:
     and ``nicerl3-spect <obsid>`` runs as the SCORPEON threads run it, from the folder holding the ObsID
     folder (https://heasarc.gsfc.nasa.gov/docs/nicer/analysis_threads/scorpeon-xspec/), with
     :data:`SETTINGS` and every other parameter at its default. Its outputs (spectrum, responses, sky ARF,
-    background RMF, the SCORPEON background model script, the load script and the plot) are stored as
+    background RMF, the SCORPEON background model script and the load script) are stored as
     the product ``spect/<obsid>/<short hash>/`` in the ``nicer`` bucket, at the paths ``nicerl3-spect``
     gave them below the ObsID folder (``xti/event_cl/ni<obsid>mpu7_sr.pha``, ...). The scripts name
     files as ``<obsid>/xti/event_cl/...``, relative to the folder it ran from. The recipe holds the

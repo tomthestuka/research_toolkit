@@ -245,8 +245,10 @@ def load_data(
                     with fits.open(f, mode='update') as hdul:
                         hdul['SPECTRUM'].header['XFLT0001'] = 'Stokes:0'
 
-                # The SCORPEON threads' load order: data, response, ARF, then the background.
+                # The load order of nicerl3-spect's load script and the SCORPEON threads: data, its bad
+                # channels ignored, response, ARF, then the background.
                 AllData(f'{grp}:{spec_index} {found["pha"]}')
+                AllData(spec_index).ignore('bad')
                 AllData(spec_index).response = found['rmf']
                 AllData(spec_index).response.arf = found['arf']
                 if bkg_file:

@@ -36,9 +36,9 @@ cl = Path(obs, "xti/event_cl")
 assert (cl / f"ni{obs}_0mpu7_cl.evt").read_bytes() == b"cleaned events"
 assert Path(obs, "auxil", f"ni{obs}.mkf").read_bytes() == b"filter file"
 root = cl / f"ni{obs}mpu7"
-for suffix in ("_sr.pha", ".rmf", ".arf", "_sk.arf", "_bk.rmf"):
+for suffix in ("_sr.pha", ".rmf", ".arf", "_sk.arf", "_bg.rmf"):
     Path(f"{root}{suffix}").write_text(suffix)
-Path(f"{root}_bg.py").write_text(f'nicer_diagrmf = "{root}_bk.rmf"\n')
+Path(f"{root}_bg.py").write_text(f'nicer_diagrmf = "{root}_bg.rmf"\n')
 Path(f"{root}_load.py").write_text(f'AllData("1:1 {root}_sr.pha")\n')
 print("   Create PHA", f"{root}_sr.pha")
 '''
@@ -88,13 +88,13 @@ def test_nicer_spect_stores_what_nicerl3_spect_wrote_beside_the_cleaned_events(s
     assert Path(call["cwd"]).parent == tmp_path and not Path(call["cwd"]).exists(), "its own folder, removed"
     root = f"xti/event_cl/ni{obs}mpu7"
     assert result["made"] is True and result["obsid"] == obs and result["exit_code"] == 0
-    assert result["files"] == sorted(f"{root}{s}" for s in ("_sr.pha", ".rmf", ".arf", "_sk.arf", "_bk.rmf",
+    assert result["files"] == sorted(f"{root}{s}" for s in ("_sr.pha", ".rmf", ".arf", "_sk.arf", "_bg.rmf",
                                                             "_bg.py", "_load.py"))
     assert "Create PHA" in result["stdout"]
     record = result["record"]
     assert record["bucket"] == "nicer" and record["key"].startswith(f"spect/{obs}/")
     [folder] = storelib.stage_in(record, tmp_path / "out")
-    assert (folder / f"{root}_bg.py").read_text() == f'nicer_diagrmf = "{obs}/{root}_bk.rmf"\n'
+    assert (folder / f"{root}_bg.py").read_text() == f'nicer_diagrmf = "{obs}/{root}_bg.rmf"\n'
     found = NICER.products(obs, str(folder))
     assert found["background"] == {"script": str(folder / f"{root}_bg.py")}
     recipe = json.loads((folder / "recipe.json").read_text())["recipe"]
