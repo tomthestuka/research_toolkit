@@ -16,7 +16,7 @@ TOOL_MANIFEST = {
         "module": "heasarc_utils.lib.heasarc_help",
         "fn": "acquire",
         "writes": ["db"],
-        "algorithm_version": "3",
+        "algorithm_version": "4",
         "description": (
             "Acquire (download) HEASARC archive data for one IXPE, NICER or NuSTAR observation into "
             "the data store, and return its record. Call this when the data catalog lists no raw "
@@ -37,8 +37,8 @@ TOOL_MANIFEST = {
                 "attitude files hk/*_det1_att_*, *_det2_att_*, *_det3_att_* (ixpecalcarf's attfiles) and the orbit "
                 "files hk/*_all_orb_* (barycorr's orbitfiles); "
                 "the rest (event_l1/, the other hk/ files) stays in the archive. For NICER, what nicerl3 "
-                "and nicerarf read: xti/event_cl/ (the cleaned events, and the ufa events the 3C50 "
-                "background model reads), auxil/ (filter, attitude and orbit files) and the archive's own "
+                "and nicerarf read: the cleaned events of xti/event_cl/ (not the ufa events, which only "
+                "the 3C50 background model reads), auxil/ (filter, attitude and orbit files) and the archive's own "
                 "xti/products/ when it has them; the unfiltered events and hk files only nicerl2 reads stay "
                 "in the archive. For NuSTAR, what nuproducts reads: event_cl/ (every mode's cleaned "
                 "events, the optical-axis, DET1, mast, PSD and attorb files), auxil/ (attitude and orbit) "

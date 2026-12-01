@@ -11,7 +11,7 @@ Given `(obsid, mission)`, download the observation from the HEASARC archive and 
 of the store the process's keys reach (`storelib.store_name()`, `TOOLKIT_STORE`): the ObsID folder's files at their paths in that folder (`event_l2/...`,
 `xti/event_cl/...`), beside the product's `recipe.json`. For every mission only what its analysis reads
 is fetched and stored (below): IXPE `event_l2/`, `auxil/`, a README, the `hk/` attitude and orbit files;
-NICER `xti/event_cl/`, `auxil/`, `xti/products/`; NuSTAR `event_cl/`, `auxil/`, the `hk/` FPM and OBEB
+NICER the cleaned events of `xti/event_cl/`, `auxil/`, `xti/products/`; NuSTAR `event_cl/`, `auxil/`, the `hk/` FPM and OBEB
 housekeeping. Each file is streamed to disk, one block in memory at a time. The result names the
 product's record, which the analysis tools take, and the record of its level-2 event.
 
@@ -74,17 +74,20 @@ Facts the live runs pinned down (don't "fix" them back):
     2026-11-29), read with the standard library (`heasarc.list_folder`, `heasarc._get` the test seam)
     whatever the download host; only folders a pattern can reach are listed (`select`). A pattern
     matches segment by segment (`heasarc.matches`: `event_l2/*` never matches `event_l2/sub/x`).
-- **NICER fetches what a reduction from the cleaned events reads** (user ruling 2026-11-30;
-  `heasarc.NICER_FETCH`): `xti/event_cl/*`, `auxil/*` and the archive's own `nicerl3` products
-  `xti/products/*` when present. `nicerl3-spect` reads `clfile` (`$CLDIR/ni$OBSID_0mpu7_cl.evt`),
-  `mkfile` (`$INDIR/auxil/ni$OBSID.mkf`) and, for the 3C50 background model only, `ufafile`
-  (`$CLDIR/ni$OBSID_0mpu7_ufa.evt`) ([help](https://heasarc.gsfc.nasa.gov/docs/software/lheasoft/help/nicerl3-spect.html));
+- **NICER fetches what a SCORPEON reduction from the cleaned events reads** (user rulings 2026-11-30;
+  `heasarc.NICER_FETCH`): `xti/event_cl/*_cl.evt*`, `auxil/*` and the archive's own `nicerl3-spect`
+  products `xti/products/*` when present (spectrum, responses, sky ARF and a SCORPEON background file).
+  `nicerl3-spect` reads `clfile` (`$CLDIR/ni$OBSID_0mpu7_cl.evt`) and `mkfile`
+  (`$INDIR/auxil/ni$OBSID.mkf`); its `ufafile` (`$CLDIR/ni$OBSID_0mpu7_ufa.evt`) "is required for the
+  3c50 background model but not the SCORPEON or space weather background models"
+  ([help](https://heasarc.gsfc.nasa.gov/docs/software/lheasoft/help/nicerl3-spect.html)), and the
+  toolkit's NICER background is SCORPEON, so the ufa events are not fetched;
   `nicerarf` takes the attitude as `attfile`, "the filter file or a NICER niNNNNNNNNNN.att file"
   ([help](https://heasarc.gsfc.nasa.gov/docs/software/lheasoft/help/nicerarf.html)); `barycorr` takes
-  `auxil/ni<obsid>.orb`. `xti/event_uf/` and `xti/hk/` (read only by `nicerl2` to re-screen; the toolkit
-  reduces no NICER data) and `log/` stay in the archive. Needed (`NICER_NEED`): the cleaned event, the
-  filter and the attitude file. The ufa file is fetched but not needed; it is the bulk of a bright
-  observation (2.15 of 3.56 GB for 6643010101).
+  `auxil/ni<obsid>.orb`. `xti/event_uf/` and `xti/hk/` (read only by `nicerl2` to re-screen) and `log/`
+  stay in the archive. Needed (`NICER_NEED`): the cleaned event, the filter and the attitude file. Without
+  the ufa events, the bulk of a bright observation (2.15 of 3.56 GB for 6643010101), 6643010101 stores
+  1.4 GB.
 - **NuSTAR fetches what `nuproducts` reads** (user ruling 2026-11-30; `heasarc.NUSTAR_FETCH`):
   `event_cl/*`, `auxil/*`, `hk/*_fpm.hk*`, `hk/*_obeb.hk*`. By default `nuproducts` reads from its input
   directory the cleaned event `<stem><A|B>01_cl.evt`, `hkfile` `<stem><A|B>_fpm.hk`, `optaxisfile`
@@ -149,7 +152,7 @@ acquire("2587020105", "nicer", host="aws")   # the S3 copy, over HTTPS
 ```
 
 Signature: `acquire(obsid, mission, *, host=None, chatter=False, timeout_s=heasarc.TIMEOUT_S)`. The
-process holds the unit's store keys (the runtime sets them); `TOOL`, `ALGORITHM_VERSION` (`"3"`: every
+process holds the unit's store keys (the runtime sets them); `TOOL`, `ALGORITHM_VERSION` (`"4"`: NICER without the ufa events; `"3"`: every
 mission stores its analysis selection; `"2"` was IXPE's alone), `KIND` (`"raw"`) are the recipe's names.
 The version is the tool's, so the bump makes a new recipe for every mission: an observation stored under
 an earlier version is downloaded once more (an IXPE one: the same files).
@@ -348,3 +351,8 @@ only) check the selection of 01002901, 6643010101 and 30702017002 on the real ar
   bytes written (`_open(start=)`, `_resumed`, `_stream`), within the deadline; a second cut or a range
   the archive does not honour fails. Tests on the local server: a resumed file stored whole, a second cut,
   a refused range.
+- 2026-11-30 — User rulings (SCORPEON is the toolkit's NICER background): `NICER_FETCH` takes only the
+  cleaned events of `xti/event_cl/` (`*_cl.evt*`), not the ufa events only 3C50 reads (`nicerl3-spect`
+  help); `ALGORITHM_VERSION` and the manifest's `algorithm_version` "4" (main's ruling: every mission's
+  download is a new recipe once). Tests: the NICER fixture holds 6643010101's whole `xti/products/`
+  listing, the selection 14 files, no ufa; the live listing asserts the cleaned event alone.

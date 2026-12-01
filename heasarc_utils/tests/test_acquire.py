@@ -62,8 +62,10 @@ NICER_ARCHIVE = [
     "xti/event_cl/ni{obsid}_0mpu7_cl.evt.gz", "xti/event_cl/ni{obsid}_0mpu7_ufa.evt.gz",
     *(f"xti/event_uf/ni{{obsid}}_0mpu{n}_uf.evt.gz" for n in range(7)),
     *(f"xti/hk/ni{{obsid}}_0mpu{n}.hk.gz" for n in range(7)),
-    "xti/products/ni{obsid}_lc.png", "xti/products/ni{obsid}mpu7.arf.gz", "xti/products/ni{obsid}mpu7.rmf.gz",
-    "xti/products/ni{obsid}mpu7_bg.pha.gz", "xti/products/ni{obsid}mpu7_sr.pha.gz",
+    "xti/products/ni{obsid}_lc.png", "xti/products/ni{obsid}_pi.png", "xti/products/ni{obsid}mpu7.arf.gz",
+    "xti/products/ni{obsid}mpu7.rmf.gz", "xti/products/ni{obsid}mpu7_bg.pha.gz",
+    "xti/products/ni{obsid}mpu7_load.xcm.gz", "xti/products/ni{obsid}mpu7_sk.arf.gz",
+    "xti/products/ni{obsid}mpu7_sr.lc.gz", "xti/products/ni{obsid}mpu7_sr.pha.gz",
 ]
 # The ObsID folder HEASARC serves for NuSTAR 30702017002 (its folder index, 2026-11-30), modes 03-05 cut.
 NUSTAR_ARCHIVE = [
@@ -83,13 +85,15 @@ ARCHIVE = {"ixpe": IXPE_ARCHIVE, "nicer": NICER_ARCHIVE, "nustar": NUSTAR_ARCHIV
 
 def _wanted(mission, files):
     """The files of an ObsID folder a mission's analysis reads, by hand from the brief's rules (not from the
-    engine's patterns): IXPE event_l2/, auxil/, README, the attitude and orbit files; NICER xti/event_cl/,
-    auxil/, xti/products/; NuSTAR event_cl/, auxil/, the FPM and OBEB housekeeping."""
+    engine's patterns): IXPE event_l2/, auxil/, README, the attitude and orbit files; NICER the cleaned events
+    of xti/event_cl/ (no ufa events: SCORPEON, not 3C50), auxil/, xti/products/; NuSTAR event_cl/, auxil/,
+    the FPM and OBEB housekeeping."""
     def keep(r):
         if mission == "ixpe":
             return r.startswith(("event_l2/", "auxil/")) or r == "README" or "_att_" in r or "_all_orb_" in r
         if mission == "nicer":
-            return r.startswith(("xti/event_cl/", "auxil/", "xti/products/"))
+            return (r.startswith(("auxil/", "xti/products/"))
+                    or (r.startswith("xti/event_cl/") and "_cl.evt" in r))
         return r.startswith(("event_cl/", "auxil/")) or r.endswith(("_fpm.hk.gz", "_obeb.hk.gz"))
     return sorted(r for r in files if keep(r))
 
@@ -434,7 +438,7 @@ def test_the_manifest_names_the_tool_its_version_and_its_store():
     schema = entry["args_schema"]
     assert schema["properties"]["timeout_s"]["type"] == "number"
     assert "14400" in schema["properties"]["timeout_s"]["description"] and "14400" in schema["description"]
-    assert ALGORITHM_VERSION == "3"
+    assert ALGORITHM_VERSION == "4"
     assert schema["required"] == ["obsid", "mission"]
 
 
@@ -548,7 +552,7 @@ def test_a_download_fetches_only_what_the_missions_analysis_reads(archive, tmp_p
     summary = acquire(obsid, mission, host=host)
 
     wanted = _wanted(mission, [r.format(obsid=obsid) for r in ARCHIVE[mission]])
-    assert len(wanted) == {"ixpe": 18, "nicer": 11, "nustar": 35}[mission]
+    assert len(wanted) == {"ixpe": 18, "nicer": 14, "nustar": 35}[mission]
     assert sorted(requested) == [(HOST_ROOT[host], r) for r in wanted], "one open per wanted file, nothing else"
     never = {"ixpe": ["event_l1/"], "nicer": ["xti/event_uf/", "xti/hk/", "log/"], "nustar": ["event_uf/"]}[mission]
     assert not [u for u in listed if u.startswith(tuple(never))], listed
@@ -873,12 +877,12 @@ def test_live_the_ixpe_selection_of_01002901_holds_what_a_level2_analysis_reads(
 
 @pytest.mark.live
 def test_live_the_nicer_selection_of_6643010101_holds_what_nicerl3_reads():
-    """The archive's own folder index (listing only): the cleaned and ufa events, the auxil/ files and the
-    archive's xti/products/; nothing from xti/event_uf/, xti/hk/ or log/."""
+    """The archive's own folder index (listing only): the cleaned events (not the ufa events, which only 3C50
+    reads), the auxil/ files and the archive's xti/products/; nothing from xti/event_uf/, xti/hk/ or log/."""
     url = "https://heasarc.gsfc.nasa.gov/FTP/nicer/data/obs/2023_05//6643010101/"
     rels = heasarc.select(url, heasarc.NICER_FETCH, timeout_s=60)
     assert [r for r in rels if r.startswith("xti/event_cl/")] == [
-        f"xti/event_cl/ni6643010101_0mpu7_{k}.evt.gz" for k in ("cl", "ufa")]
+        "xti/event_cl/ni6643010101_0mpu7_cl.evt.gz"]
     assert {"auxil/ni6643010101.att.gz", "auxil/ni6643010101.mkf.gz", "auxil/ni6643010101.orb.gz"} <= set(rels)
     assert "xti/products/ni6643010101mpu7_sr.pha.gz" in rels
     assert not any(r.startswith(("xti/event_uf/", "xti/hk/", "log/")) for r in rels)
