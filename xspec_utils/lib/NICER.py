@@ -43,6 +43,11 @@ KIND = "spect"
 #: also supports PyXSPEC, by setting outlang=python"); ``ufafile=NONE``: the ufa events are read only by
 #: the 3C50 model ("You may set ufafile=NONE if you are not using the 3C50 background model").
 SETTINGS = {"bkgmodeltype": "scorpeon", "bkgformat": "script", "outlang": "python", "ufafile": "NONE"}
+#: A HEASoft task run with no console: "The HEADASNOQUERY variable prevents tasks from querying any missing
+#: parameter values. Setting the HEADASPROMPT variable to "/dev/null" redirects prompts to the null stream
+#: and prevents tasks from trying to open the console terminal" (HEASoft, "Good Scripting Practices For
+#: Batch Processing", https://heasarc.gsfc.nasa.gov/lheasoft/scripting.html).
+BATCH = {"HEADASNOQUERY": "", "HEADASPROMPT": "/dev/null"}
 #: How long one ``nicerl3-spect`` run may take (seconds), below the tool's call timeout (tool_config.yaml).
 SPECT_TIMEOUT_S = 3000
 
@@ -117,7 +122,8 @@ def _versions() -> dict:
     """What, besides the tool and its settings, decides ``nicerl3-spect``'s bytes: the HEASoft release
     (``fversion``) and the NICER calibration index of the CALDB it reads (``$CALDB/data/nicer/xti/
     caldb.indx``, which names every current calibration file), by its SHA-256."""
-    heasoft = subprocess.run(["fversion"], capture_output=True, text=True, check=True).stdout.strip()
+    heasoft = subprocess.run(["fversion"], capture_output=True, text=True, check=True,
+                             env={**os.environ, **BATCH}).stdout.strip()
     index = Path(os.environ["CALDB"]) / "data/nicer/xti/caldb.indx"
     return {"heasoft": heasoft, "nicer_caldb_index_sha256": hashlib.sha256(index.read_bytes()).hexdigest()}
 
@@ -164,7 +170,8 @@ def nicer_spect(raw: dict, staged: str | None = None) -> dict:
         try:
             (run_dir / obs).symlink_to(work, target_is_directory=True)
             args = ["nicerl3-spect", obs, *(f"{k}={v}" for k, v in SETTINGS.items()), "clobber=YES"]
-            done = subprocess.run(args, cwd=run_dir, capture_output=True, text=True, timeout=SPECT_TIMEOUT_S)
+            done = subprocess.run(args, cwd=run_dir, capture_output=True, text=True, timeout=SPECT_TIMEOUT_S,
+                                  env={**os.environ, **BATCH})
         finally:
             shutil.rmtree(run_dir, ignore_errors=True)
         log.append(done.stdout + done.stderr)

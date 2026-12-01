@@ -16,7 +16,9 @@
 set -u
 : "${HEADAS:?source headas-init.sh of HEASoft first}"
 : "${CALDB:?set CALDB, CALDBCONFIG and CALDBALIAS first}"
-export HEADASNOQUERY=YES
+# No console: https://heasarc.gsfc.nasa.gov/lheasoft/scripting.html
+export HEADASNOQUERY=
+export HEADASPROMPT=/dev/null
 
 LOG_L3="nicer_l3.log"
 : > "$LOG_L3"   # truncate existing

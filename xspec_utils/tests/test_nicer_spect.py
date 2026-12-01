@@ -27,7 +27,8 @@ import json, os, sys
 from pathlib import Path
 obs = sys.argv[1]
 with open(os.environ["STAND_IN_LOG"], "a") as log:
-    log.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd()}) + "\n")
+    log.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "batch": [os.environ.get("HEADASNOQUERY"),
+                                                                           os.environ.get("HEADASPROMPT")]}) + "\n")
 if os.environ.get("STAND_IN_STATUS"):
     print("no good exposure")
     sys.exit(int(os.environ["STAND_IN_STATUS"]))
@@ -83,6 +84,7 @@ def test_nicer_spect_stores_what_nicerl3_spect_wrote_beside_the_cleaned_events(s
     [call] = nicerl3_spect()
     assert call["argv"] == [obs, "bkgmodeltype=scorpeon", "bkgformat=script", "outlang=python", "ufafile=NONE",
                             "clobber=YES"]
+    assert call["batch"] == ["", "/dev/null"], "no console: HEASoft's batch settings"
     assert Path(call["cwd"]).parent == tmp_path and not Path(call["cwd"]).exists(), "its own folder, removed"
     root = f"xti/event_cl/ni{obs}mpu7"
     assert result["made"] is True and result["obsid"] == obs and result["exit_code"] == 0
