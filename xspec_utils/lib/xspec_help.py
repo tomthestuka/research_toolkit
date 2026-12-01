@@ -236,20 +236,30 @@ def load_data(
         elif inst == 'NICER':
             result['NICER'] = {}
             for obs, folder in zip(epoch['NICER'], folders['NICER']):
-                src, bkg = _NICER.pha(obs, folder, chatter=chatter)
-                f_rmf = _NICER.rmf(obs, folder, chatter=chatter)
-                f_arf = _NICER.arf(obs, folder, chatter=chatter)
+                found = _NICER.products(obs, folder)
+                bkg_file = found['background'].get('file')
+                if chatter:
+                    print(f'NICER {obs} products: {found}')
 
-                for f in (src, bkg):
+                for f in filter(None, (found['pha'], bkg_file)):
                     with fits.open(f, mode='update') as hdul:
                         hdul['SPECTRUM'].header['XFLT0001'] = 'Stokes:0'
 
-                AllData(f'{grp}:{spec_index} {src}')
-                AllData(spec_index).background = bkg
-                AllData(spec_index).response = f_rmf
-                AllData(spec_index).response.arf = f_arf
+                # The SCORPEON threads' load order: data, response, ARF, then the background.
+                AllData(f'{grp}:{spec_index} {found["pha"]}')
+                AllData(spec_index).response = found['rmf']
+                AllData(spec_index).response.arf = found['arf']
+                if bkg_file:
+                    AllData(spec_index).background = bkg_file
+                else:
+                    load_scorpeon(found['background']['script'], spec_index, obs)
                 AllData(spec_index).ignore(
                     f'**-{nicer_erange[0]} {nicer_erange[1]}-**')
+                if not bkg_file:
+                    frozen = freeze_scorpeon_low_energy(spec_index, nicer_erange[0])
+                    if frozen:
+                        print(f'NICER {obs}: SCORPEON parameters frozen below {nicer_erange[0]} keV '
+                              f'(the NICER thread\'s rule): {", ".join(frozen)}')
                 result['NICER'][obs] = {'mpu7': [spec_index]}
                 if chatter:
                     print(f'Loaded NICER {obs}: group {grp}, spec {spec_index}')
@@ -316,6 +326,67 @@ def load_data(
     return result
 
 
+#: SCORPEON parameters to freeze when the low energies are ignored, by the lowest energy noticed (keV):
+#: "If you ignore 0.5 keV and below, freeze the noise_norm, lhb_em and gal_nh parameters. If you ignore
+#: 1.0 keV and below, also freeze the halo_em parameter" (NICER thread "Using SCORPEON Models in XSPEC",
+#: https://heasarc.gsfc.nasa.gov/docs/nicer/analysis_threads/scorpeon-xspec/). ``(model name, component
+#: suffix, parameter)``: the background script names its models ``nxb`` and ``sky`` and its components
+#: ``niscorpv<NN>_<suffix>``; ``noise_norm`` is the noise component's ``norm``.
+SCORPEON_LOW_ENERGY = ((0.5, (('nxb', '_noise', 'norm'), ('sky', '_sky', 'lhb_em'), ('sky', '_sky', 'gal_nh'))),
+                       (1.0, (('sky', '_sky', 'halo_em'),)))
+
+
+def load_scorpeon(script: str, spec_index: int, obs: str) -> None:
+    """Attach the SCORPEON background model of NICER ObsID *obs* (the PyXspec script ``nicerl3-spect``
+    wrote with ``bkgformat=script outlang=python``) to XSPEC spectrum *spec_index*, as the NICER
+    threads load it: ``nicer_bkgspect`` set to the spectrum, then the script executed from the folder
+    ``nicerl3-spect`` ran from (help ``nicerl3-spect``, "Python Usage": ``exec(open(...).read())``
+    after ``from xspec import *``; scorpeon-xspec: "You must run both from the same working
+    directory"). The script names its files ``<obsid>/xti/event_cl/...``; *script* lies in the ObsID
+    folder's ``xti/event_cl/``, which a link named *obs* reaches from that folder. The script defines
+    the background models as XSPEC sources of their own (``nxb``, ``sky``) and sets their a priori
+    values, ranges and frozen flags; the source model stays source 1."""
+    import xspec
+
+    obs_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(script))))
+    run_dir = os.path.join(os.path.dirname(obs_dir), f'.{os.path.basename(obs_dir)}.nicerl3')
+    os.makedirs(run_dir, exist_ok=True)
+    link = os.path.join(run_dir, obs)
+    if not os.path.islink(link):
+        os.symlink(obs_dir, link, target_is_directory=True)
+    names = {k: getattr(xspec, k) for k in dir(xspec) if not k.startswith('_')}
+    names['nicer_bkgspect'] = spec_index
+    with open(script, encoding='utf-8') as fh:
+        code = compile(fh.read(), script, 'exec')
+    here = os.getcwd()
+    os.chdir(run_dir)
+    try:
+        exec(code, names)
+    finally:
+        os.chdir(here)
+
+
+def freeze_scorpeon_low_energy(spec_index: int, lowest_kev: float) -> list[str]:
+    """Freeze the SCORPEON parameters of spectrum *spec_index*'s data group that the NICER threads
+    freeze when the energies at and below 0.5 or 1.0 keV are ignored (:data:`SCORPEON_LOW_ENERGY`),
+    for a noticed range starting at *lowest_kev*. Returns the parameters frozen, ``<model>:<component>.
+    <parameter>``; a parameter the model lacks raises :class:`ValueError`."""
+    group = AllData(spec_index).dataGroup
+    frozen = []
+    for edge, params in SCORPEON_LOW_ENERGY:
+        if lowest_kev < edge:
+            continue
+        for model, suffix, name in params:
+            m = AllModels(group, model)
+            comps = [c for c in m.componentNames if c.endswith(suffix) and name in getattr(m, c).parameterNames]
+            if len(comps) != 1:
+                raise ValueError(f'the SCORPEON model {model} holds no one component *{suffix} with {name}: '
+                                 f'{m.componentNames}')
+            getattr(getattr(m, comps[0]), name).frozen = True
+            frozen.append(f'{model}:{comps[0]}.{name}')
+    return frozen
+
+
 def session_mark() -> str:
     """A hash of the data the XSPEC session holds: for each loaded spectrum, in index order, its
     data group, noticed channels, and the bytes of its spectrum, background, RMF and ARF files (a
@@ -366,21 +437,38 @@ def _fitted(p) -> dict:
     return {'value': p.values[0], 'sigma': p.sigma}
 
 
+def _models(dg: int) -> list:
+    """The models of data group *dg*, each with the prefix its parameters are named by: the unnamed
+    source model (no prefix), then each named model of another source the group holds (``<name>:``, the
+    notation XSPEC uses, e.g. a NICER spectrum's SCORPEON background ``nxb:`` and ``sky:``), in source
+    order (``AllModels.sources``)."""
+    out = [(AllModels(dg), '')]
+    for _source, name in sorted(AllModels.sources.items()):
+        if not name:
+            continue
+        try:
+            out.append((AllModels(dg, name), f'{name}:'))
+        except Exception:  # the group holds no spectrum with a response for this source
+            continue
+    return out
+
+
 def free_parameters() -> dict:
     """Every free parameter of the session at its best fit, ``{"model": {data group: {
     "<component>.<parameter>": {"value", "sigma"}}}, "response": {spectrum: {"gain.<parameter>":
-    {"value", "sigma"}}}}`` (groups and spectra as text): the model's parameters and each spectrum's
-    gain parameters while its gain is on (``Response.gain.isOn``); a parameter is free when it is
-    neither frozen nor linked."""
+    {"value", "sigma"}}}}`` (groups and spectra as text): the source model's parameters, a named
+    model's as ``<name>:<component>.<parameter>`` (a NICER spectrum's SCORPEON background, ``nxb:``
+    and ``sky:``, :func:`_models`), and each spectrum's gain parameters while its gain is on
+    (``Response.gain.isOn``); a parameter is free when it is neither frozen nor linked."""
     free = {'model': {}, 'response': {}}
     for dg in range(1, AllData.nGroups + 1):
-        m = AllModels(dg)
-        for comp in m.componentNames:
-            component = getattr(m, comp)
-            for name in component.parameterNames:
-                p = getattr(component, name)
-                if not p.frozen and not p.link:
-                    free['model'].setdefault(str(dg), {})[f'{comp}.{name}'] = _fitted(p)
+        for model, prefix in _models(dg):
+            for comp in model.componentNames:
+                component = getattr(model, comp)
+                for name in component.parameterNames:
+                    p = getattr(component, name)
+                    if not p.frozen and not p.link:
+                        free['model'].setdefault(str(dg), {})[f'{prefix}{comp}.{name}'] = _fitted(p)
     for i in range(1, AllData.nSpectra + 1):
         gain = AllData(i).response.gain
         if gain.isOn:
