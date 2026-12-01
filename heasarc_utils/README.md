@@ -86,8 +86,8 @@ Facts the live runs pinned down (don't "fix" them back):
   ([help](https://heasarc.gsfc.nasa.gov/docs/software/lheasoft/help/nicerarf.html)); `barycorr` takes
   `auxil/ni<obsid>.orb`. `xti/event_uf/` and `xti/hk/` (read only by `nicerl2` to re-screen) and `log/`
   stay in the archive. Needed (`NICER_NEED`): the cleaned event, the filter and the attitude file. Without
-  the ufa events, the bulk of a bright observation (2.15 of 3.56 GB for 6643010101), 6643010101 stores
-  1.4 GB.
+  the ufa events, the bulk of a bright observation (2.15 of 3.56 GB for 6643010101), 6643010101 transfers
+  1.4 GB and stores 2.3 GB gunzipped (production acquire, 2026-11-30: 14 files, `raw/6643010101/44c8810b`).
 - **NuSTAR fetches what `nuproducts` reads** (user ruling 2026-11-30; `heasarc.NUSTAR_FETCH`):
   `event_cl/*`, `auxil/*`, `hk/*_fpm.hk*`, `hk/*_obeb.hk*`. By default `nuproducts` reads from its input
   directory the cleaned event `<stem><A|B>01_cl.evt`, `hkfile` `<stem><A|B>_fpm.hk`, `optaxisfile`
@@ -101,7 +101,8 @@ Facts the live runs pinned down (don't "fix" them back):
   (`NUSTAR_NEED`): both modules' 01 cleaned events, FPM housekeeping, optical-axis and DET1 files, the
   mast aspect and the attitude file (present in 10002008001, 30702017002, 80902318002).
 - **Selected vs whole folder** (compressed, as the archive serves it; listings of 2026-11-30): IXPE
-  01002901 1.58 of 9.15 GB; NICER 4690010101 0.11 of 0.41, 6643010101 3.56 of 5.19, 2587020105 (the
+  01002901 1.58 of 9.15 GB; NICER 4690010101 0.11 of 0.41, 6643010101 3.56 of 5.19 (1.41 without the ufa events, since
+  `algorithm_version` 4), 2587020105 (the
   longest NICER exposure) 8.04 of 11.22; NuSTAR 30702017002 2.03 of 4.31, 80902318002 1.92 of 4.09,
   10002008001 0.41 of 1.06.
 - **The download** streams each selected file from the host asked for, one 1 MiB block in memory at a
