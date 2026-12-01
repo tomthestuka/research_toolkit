@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import os
 import runpy
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -129,14 +130,14 @@ def test_group_pha_groups_a_file_of_a_stored_product(seed, store, tmp_path, out)
     files = {f"spectra/{p.name}": base64.b64encode(p.read_bytes()).decode("ascii") for p in made.iterdir()}
     record = seed(kind="pha", subject="9" + str(int(store["tag"], 16))[:7], bucket="ixpe", files=files)["record"]
 
-    staged = tmp_path / "staged"
-    result = xspec_help.group_pha(record, "spectra/src.pha", str(out / "grouped.pha"), [2.0, 5.0, 9.0],
-                                  staged=str(staged))
+    result = xspec_help.group_pha(record, "spectra/src.pha", str(out / "grouped.pha"), [2.0, 5.0, 9.0])
     assert [p["path"] for p in result["products"]] == [str(out / "grouped.pha")]
     with fits.open(out / "grouped.pha") as hdul:
         assert hdul["SPECTRUM"].data["GROUPING"].tolist() == [0, 1, -1, -1, 1, -1, -1, -1, 0, 0]
         respfile = Path(hdul["SPECTRUM"].header["RESPFILE"])
-    assert respfile.name == "resp.rmf" and respfile.is_relative_to(staged) and respfile.is_file()
+    staged = respfile.parents[5]   # <staged>/ixpe/pha/<subject>/<hash>/spectra/resp.rmf
+    assert respfile.name == "resp.rmf" and staged.name.startswith("group_pha-staged-") and respfile.is_file()
+    assert staged.parent == Path(tempfile.gettempdir()), "staged in the temporary area, kept for the copy"
     (respfile.parent / "planted.pha").write_bytes((made / "src.pha").read_bytes())
     for member in ("spectra/missing.pha", "../recipe.json", "/etc/passwd", "recipe.json", "spectra/planted.pha",
                    "spectra"):
@@ -420,8 +421,7 @@ def test_plot_iqu_returns_one_figure_per_du(xspec_session, seed, out, tmp_path, 
     import ixpeobssim
     from xspec import AllData, Model
 
-    indices = xspec_help.load_data({"IXPE": [IXPE_OBS], "STATE": "test"}, ixpe=_stored_spectra(seed, IXPE_OBS),
-                                   staged=str(tmp_path / "staged"))
+    indices = xspec_help.load_data({"IXPE": [IXPE_OBS], "STATE": "test"}, ixpe=_stored_spectra(seed, IXPE_OBS))
     # Responses that exist where the headers name them are read from the installed CALDB too.
     pha = IXPE_ROOT / IXPE_OBS / "event_l2"
     named = fits.getheader(next(pha.glob("*_det1_*_src_pha1.fits")), "SPECTRUM")["RESPFILE"]
@@ -448,8 +448,7 @@ def test_load_data_reads_ixpe_responses_from_the_installed_ixpeobssim(xspec_sess
     obs = "02008201"  # its PHA headers name responses under the removed install
     pha = IXPE_ROOT / obs / "event_l2" / f"ixpe{obs}_det1_evt2_v01_rej_src_pha1.fits"
     assert fits.getheader(pha, "SPECTRUM")["RESPFILE"].startswith("/grad/fzhou/.local/")
-    indices = xspec_help.load_data({"IXPE": [obs], "STATE": "test"}, ixpe=_stored_spectra(seed, obs),
-                                   staged=str(tmp_path / "staged"))
+    indices = xspec_help.load_data({"IXPE": [obs], "STATE": "test"}, ixpe=_stored_spectra(seed, obs))
     printed = capsys.readouterr().out
 
     assert AllData.nSpectra == 9

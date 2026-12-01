@@ -160,7 +160,8 @@ products and moves "current". The toolkit's side:
 - **Layout** (`storelib/README.md`): `<bucket>/<kind>/<subject>/<short hash>[.<generation>]/<file>` plus
   a `recipe.json` written last. Here bucket = the mission as HEASARC names it (`ixpe`, `nicer`,
   `nustar`), subject = the ObsID, kind = `raw` (an archive download, laid out as HEASARC's ObsID
-  folder) or `pha` (IXPE Stokes spectra); the root `README.md` is the briefing.
+  folder), `pha` (IXPE Stokes spectra) or `spect` (NICER spectral products with the SCORPEON background
+  model, `xspec_utils.nicer_spect`); the root `README.md` is the briefing.
 - **A product is made once per recipe** — tool (manifest key), `algorithm_version` (manifest; bump it
   when what the tool stores changes), settings, input records — through `storelib.produce`: claim,
   create-only uploads with five metadata entries, `recipe.json`, commit (or fail with the reason). A
@@ -217,7 +218,8 @@ envs/<id>/
   build (its conda package needs python <=3.14.7, cp314, and numpy >=1.25,<3; the human `astropy`
   environment holding it runs these two), so its lock pins them, with the C++/Fortran runtimes at
   least those HEASoft's libraries need; it also holds the store's clients (boto3 with awscrt, s3fs,
-  psycopg) and pytest.
+  psycopg) and pytest. Its `boot.py` sets `xset DISABLE_ANALYTIC_GRAD yes` (finite-difference fit gradients; XSPEC 13.0's analytic gradient
+  left a source parameter at zero gradient beside NICER's SCORPEON background sources, 2026-11-30).
 - `envs/archive/` serves `heasarc_utils` and `catalog_utils` (built: astroquery, astropy, boto3 with
   awscrt, s3fs, psycopg, pytest). The derived default environment cannot gain packages and the human
   `astropy` environment lacks the store's clients, so these packages name a built one, named after
@@ -335,3 +337,8 @@ envs/<id>/
 - 2026-11-29 — `envs/xspec/` re-locked for HEASoft 6.37.1's PyXspec (Python 3.14.7, numpy 2.5.5,
   astropy 8.0.3, scipy 1.18.1, matplotlib 3.11.2, `ixpeobssim` 33.2.1 by pip), solved with
   `env_build.solve` and pinned with `pin_wheels`; the 6.34 machine is retired.
+- 2026-11-30 — §6: kind `spect` (NICER spectral products with the SCORPEON background model, made by
+  `xspec_utils.nicer_spect`; user rulings: SCORPEON is NICER's background, products where `nicerl3-spect`
+  and the archive put them).
+- 2026-11-30 — §6b: `envs/xspec/boot.py` switches XSPEC's analytic fit gradient off (`DISABLE_ANALYTIC_GRAD`;
+  main's investigation of the SCORPEON fit on NICER 6643010101).

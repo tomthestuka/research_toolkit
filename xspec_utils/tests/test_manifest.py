@@ -82,3 +82,11 @@ def test_group_pha_reads_a_stored_product():
     assert schema["properties"]["pha"]["kind"] == "record"
     assert not any(p["kind"] == "path" for p in schema["properties"].values())
 
+
+def test_nicer_spect_entry_names_the_tool_its_version_and_its_store():
+    from xspec_utils.lib import NICER
+
+    entry = TOOL_MANIFEST[NICER.TOOL]
+    assert (entry["module"], entry["fn"]) == ("xspec_utils.lib.NICER", "nicer_spect")
+    assert entry["writes"] == ["db"] and entry["algorithm_version"] == NICER.ALGORITHM_VERSION
+    assert entry["args_schema"]["properties"]["raw"]["kind"] == "record"

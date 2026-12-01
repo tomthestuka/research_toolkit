@@ -295,18 +295,21 @@ IXPE_FETCH = ("event_l2/*", "auxil/*", "README*", "readme*", "hk/*_det[123]_att_
 IXPE_NEED = (*(f"{folder}/*_det{n}_{kind}_*.fits*" for n in (1, 2, 3)
                for folder, kind in (("event_l2", "evt2"), ("hk", "att"))), "hk/*_all_orb_*.fits*")
 
-#: What a NICER analysis from the cleaned events reads (user ruling 2026-11-30): ``nicerl3-spect`` and
-#: ``nicerl3-lc`` take the cleaned event file ``clfile`` (``$CLDIR/ni$OBSID_0mpu7_cl.evt``), the filter
-#: file ``mkfile`` (``$INDIR/auxil/ni$OBSID.mkf``) and, for the 3C50 background model only, the
-#: unfiltered-all file ``ufafile`` (``$CLDIR/ni$OBSID_0mpu7_ufa.evt``) (HEASoft help ``nicerl3-spect``);
-#: ``nicerarf`` takes the attitude as ``attfile``, "the filter file or a NICER niNNNNNNNNNN.att file"
-#: (HEASoft help ``nicerarf``); ``barycorr`` takes the orbit file ``auxil/ni<obsid>.orb``. So: every file of
-#: ``xti/event_cl/`` and ``auxil/``, and the archive's own ``nicerl3`` products ``xti/products/`` when it has
-#: them (pha, rmf, arf; a few MB, e.g. 6643010101). Not fetched: ``xti/event_uf/`` and ``xti/hk/``, which
-#: only ``nicerl2`` reads to re-screen the events (the toolkit reduces no NICER data), and ``log/``. Needed:
-#: the cleaned event, the filter file and the attitude file (all present in 1050360101, 4690010101,
-#: 6643010101 and 2587020105, checked 2026-11-30); the ufa file is fetched when present, not needed.
-NICER_FETCH = ("xti/event_cl/*", "auxil/*", "xti/products/*")
+#: What a NICER analysis from the cleaned events reads (user rulings 2026-11-30): ``nicerl3-spect`` and
+#: ``nicerl3-lc`` take the cleaned event file ``clfile`` (``$CLDIR/ni$OBSID_0mpu7_cl.evt``) and the filter
+#: file ``mkfile`` (``$INDIR/auxil/ni$OBSID.mkf``); the unfiltered-all file ``ufafile``
+#: (``$CLDIR/ni$OBSID_0mpu7_ufa.evt``) "is required for the 3c50 background model but not the SCORPEON or
+#: space weather background models" (HEASoft help ``nicerl3-spect``), and the toolkit's NICER background is
+#: SCORPEON (user ruling 2026-11-30), so the ufa file is not fetched; ``nicerarf`` takes the attitude as
+#: ``attfile``, "the filter file or a NICER niNNNNNNNNNN.att file" (HEASoft help ``nicerarf``); ``barycorr``
+#: takes the orbit file ``auxil/ni<obsid>.orb``. So: the cleaned events of ``xti/event_cl/``, every file of
+#: ``auxil/``, and the archive's own ``nicerl3-spect`` products ``xti/products/`` when it has them (pha,
+#: rmf, arf, sky arf, a SCORPEON background file; a few MB, e.g. 6643010101). Not fetched: the ufa events
+#: (the bulk of a bright observation, 2.15 of 3.56 GB for 6643010101), ``xti/event_uf/`` and ``xti/hk/``,
+#: which only ``nicerl2`` reads to re-screen the events, and ``log/``. Needed: the cleaned event, the
+#: filter file and the attitude file (all present in 1050360101, 4690010101, 6643010101 and 2587020105,
+#: checked 2026-11-30; their ``xti/event_cl/`` held only the cl and ufa events).
+NICER_FETCH = ("xti/event_cl/*_cl.evt*", "auxil/*", "xti/products/*")
 NICER_NEED = ("xti/event_cl/*_0mpu7_cl.evt*", "auxil/*.mkf*", "auxil/*.att*")
 #: What a NuSTAR analysis from the cleaned events reads (user ruling 2026-11-30): ``nuproducts`` reads,
 #: by default from its input directory, the cleaned event ``<stem><A|B>01_cl.evt``, the housekeeping file

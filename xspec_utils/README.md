@@ -17,7 +17,7 @@ A Python/Bash toolkit for joint spectro-polarimetric analysis of X-ray binary da
 lib/                        # Python library modules
   xspec_help.py             # Core: data loading, fitting, inspection, rebinning
   red_ixpe.py               # IXPE reduction: PCUBE, PHA1/Q/U extraction, MJD, hardness ratio
-  NICER.py                  # NICER file locators (PHA, RMF, ARF)
+  NICER.py                  # NICER products (nicerl3-spect's or the archive's) and the nicer_spect tool
   NuSTAR.py                 # NuSTAR file locators (PHA grouped, RMF, ARF)
   find_src.py               # Automated source centroiding and region file generation
   src_pos.py                # Catalogue of IXPE source coordinates (RA, Dec)
@@ -27,7 +27,7 @@ IXPE/
   filter_inst_bkg_IXPE.sh   # Batch unzip + instrumental background rejection
 
 NICER/
-  nicer_red.sh              # Batch nicerl3-spect reduction (3C50 background)
+  nicer_red.sh              # Batch nicerl3-spect reduction (SCORPEON background model)
 
 NuSTAR/
   nustar_red.sh             # Batch nuproducts (FPMA/FPMB) + source detection
@@ -152,7 +152,7 @@ def load_data(
     nicer: dict | list | None = None,
     nustar: dict | list | None = None,
     ixpe_erange: list[float] = [2.0, 8.0],
-    nicer_erange: list[float] = [1.0, 10.0],
+    nicer_erange: list[float] = [0.22, 15.0],
     nustar_erange: list[float] = [4.0, 50.0],
     nustar_use_bkg: bool = False,
     clear_existing: bool = True,
@@ -167,15 +167,15 @@ def load_data(
 |---|---|---|---|
 | `epoch` | `dict` | — | Single-epoch sub-dict from `epoch.epoch`, e.g. `epoch.epoch['E5']`. Expected keys: `'IXPE'`, `'NICER'`, `'NuSTAR'` (each a list of obs-ID strings) and `'STATE'`. Instruments absent from the dict are silently skipped.|
 | `ixpe` | record | `None` | The record (`{store, bucket, key, version_id}`, a product's `recipe.json`) of the product holding the IXPE ObsID's Stokes I/Q/U source and background PHA1 files found by `red_ixpe.spectra` anywhere in the product. Required when `'IXPE'` is in `epoch`. |
-| `nicer` | record(s) | `None` | One record per NICER ObsID, in the epoch's order: products holding `xti/event_cl/*sr.pha`, `*bg.pha`, `*mpu7.rmf`, `*mpu7.arf`. Required when `'NICER'` is in `epoch`. |
+| `nicer` | record(s) | `None` | One record per NICER ObsID, in the epoch's order: `nicer_spect`'s product (`spect/<obsid>/...`, `nicerl3-spect`'s outputs in `xti/event_cl/` with the SCORPEON model script) or an archive download whose `xti/products/` holds the archive's own products (a static SCORPEON background file); `NICER.products` finds them. Required when `'NICER'` is in `epoch`. |
 | `nustar` | record(s) | `None` | One record per NuSTAR ObsID, in the epoch's order: products holding `products/*sr_grp.pha`, `*bk.pha`, `*rmf`, `*arf` (FPMA, FPMB). Required when `'NuSTAR'` is in `epoch`. |
 | `ixpe_erange` | `list[float]` | `[2.0, 8.0]` | Energy range `[lo, hi]` in keV to *notice* for IXPE spectra. |
-| `nicer_erange` | `list[float]` | `[1.0, 10.0]` | Energy range `[lo, hi]` in keV to *notice* for NICER spectra. |
+| `nicer_erange` | `list[float]` | `[0.22, 15.0]` | Energy range `[lo, hi]` in keV to *notice* for NICER spectra: by default the NICER thread's recommended range for a SCORPEON background (user ruling 2026-11-30), within `NICER.BAND` (0.22–15.01 keV, the channels `nicerl3-spect` marks good), else `ValueError` before staging. |
 | `nustar_erange` | `list[float]` | `[4.0, 50.0]` | Energy range `[lo, hi]` in keV to *notice* for NuSTAR spectra. |
 | `nustar_use_bkg` | `bool` | `False` | Load NuSTAR background spectrum. Disabled by default because clean background regions are often unavailable for bright sources like Cyg X-1. |
 | `clear_existing` | `bool` | `True` | Call `AllData.clear()` and `AllModels.clear()` before loading. With `False` the spectra are added after those the session holds (new indices and data groups), so the first instrument is data group 1 only on a cleared session. |
 | `chatter` | `bool` | `False` | Print file paths and per-instrument loading summaries. |
-| `staged` | `str \| None` | `None` | Where records are staged (`storelib.stage_in`, every file checked against its recorded sha256); default `staged/` in the working folder. |
+| `staged` | `str \| None` | `None` | Where records are staged (`storelib.stage_in`, every file checked against its recorded sha256); default a new temporary folder (`load_data-staged-*`), kept for the session, whose files XSPEC and the mark read (scratch in the CI pipeline's classes). |
 
 Before staging, each record is checked: one per ObsID, a product's `recipe.json`, and a key whose
 subject is that ObsID (`<kind>/<obsid>/...`); otherwise `ValueError`. The IXPE copies are read-only;
@@ -437,8 +437,8 @@ Extracts XSPEC plot data for one spectrum and rebins to coarser energy edges usi
 #### `xspec_help.group_pha(pha, member, outfile, e_edges, staged=None)` and `group_pha_file(infile, outfile, e_edges)`
 
 `group_pha` (the tool) groups one file of a stored product: `pha` is the product's record (its key
-ends in `recipe.json`), staged with `storelib.stage_in` below `staged` (default `group_pha_staged/` in
-the working folder, apart from `load_data`'s `staged/`, whose NICER and NuSTAR copies it edits), each
+ends in `recipe.json`), staged with `storelib.stage_in` below `staged` (default a new temporary folder,
+`group_pha-staged-*`, kept: the grouped copy names its response there; apart from `load_data`'s staged copies, whose NICER and NuSTAR copies it edits), each
 file checked against its recorded hash; `member` is the file's path inside the product. A record of
 one object, or a member that is no file of the product, raises
 `ValueError`, the latter naming the product's files: a member is one of the files the product's
@@ -574,21 +574,102 @@ Computes the hardness ratio `H/S` for a given observation by loading PHA files i
 
 ---
 
-### `NICER` — NICER file locators
+### `NICER` — NICER spectral products and `nicer_spect`
 
-All three functions share the same signature pattern: `(obs: str, obs_dir: str, chatter=False)`, `obs_dir` the observation's folder (its product staged from the store). They glob under `<obs_dir>/xti/event_cl/` and raise `ValueError` if exactly one match is not found.
+NICER's background is the NICER team's **SCORPEON** model (user ruling 2026-11-30, replacing 3C50),
+used as the HEASARC threads describe it
+([overview](https://heasarc.gsfc.nasa.gov/docs/nicer/analysis_threads/scorpeon-overview/),
+[XSPEC](https://heasarc.gsfc.nasa.gov/docs/nicer/analysis_threads/scorpeon-xspec/),
+[versions](https://heasarc.gsfc.nasa.gov/docs/nicer/analysis_threads/scorpeon-versions/),
+[`nicerl3-spect`](https://heasarc.gsfc.nasa.gov/docs/software/lheasoft/help/nicerl3-spect.html)): a
+fittable XSPEC background model (the recommended form), or a static background file.
 
-#### `NICER.pha(obs, obs_dir)`
-Locates source (`*sr.pha`) and background (`*bg.pha`) PHA files.
-**Returns** `tuple[str, str]` — `(src_pha, bkg_pha)`.
+**Where the products are** (user ruling 2026-11-30: the archive's layout and the threads', not a
+hand-built one). `nicerl3-spect` writes every output beside the cleaned events, `<obsid>/xti/event_cl/`
+by default, named after `ni<obsid>`: `mpu7_sr.pha`, `mpu7.rmf`, `mpu7.arf`, `mpu7_sk.arf` (sky ARF),
+`mpu7_bg.rmf` (background RMF; the online help says `_bk`, the installed parameter file and the SCORPEON thread `_bg`), and `mpu7_bg.py` (the SCORPEON model, `bkgformat=script outlang=python`)
+or `mpu7_bg.pha` (`bkgformat=file`). The archive keeps its own `nicerl3-spect` products, when it has
+them, in `xti/products/` under the same names (6643010101: a static SCORPEON v22 background file;
+4690010101 has none).
 
-#### `NICER.rmf(obs, obs_dir)`
-Locates the RMF file (`*mpu7.rmf`).
-**Returns** `str`.
+- `NICER.names(obs)` — the default output names.
+- `NICER.products(obs, obs_dir)` — the products in the ObsID folder `obs_dir` (a staged product): those in
+  `xti/event_cl/`, else the archive's in `xti/products/`; returns `{"folder", "pha", "rmf", "arf",
+  "background": {"script": path} | {"file": path}}`. Raises `ValueError` naming where it looked when
+  neither folder holds the spectrum, both do, a response (or, for the model, the sky ARF or background
+  RMF) is missing, or the folder holds both background forms or neither.
+- `NICER.BAND` — (0.22, 15.01) keV, the channels `nicerl3-spect` marks good (default `noticerange`
+  22:1500; QUALITY bad elsewhere); `load_data` refuses a `nicer_erange` outside it.
+- `NICER.check_scorpeon_file(path)` — `ValueError` unless a static background spectrum's header names a
+  SCORPEON model (`FKSRC<nnn>` = `niscorpv<NN>_...`, XSPEC `fakeit` of the models, as the archive's file
+  of 6643010101 carries); the message names what the header holds (user ruling 2026-11-30).
+- `NICER.observation(record)` — the ObsID of the one `xti/event_cl/ni<obsid>_0mpu7_cl.evt` a `nicer`
+  product's `recipe.json` lists (one ranged read), so an acquire download and a data set seeded for a test
+  both serve; `ValueError` for another bucket, a non-product record, or none or several cleaned events.
+- `NICER.nicer_spect(raw)` (the `nicer_spect` tool) — runs `nicerl3-spect <obsid>
+  bkgmodeltype=scorpeon bkgformat=script outlang=python ufafile=NONE clobber=YES` (`NICER.SETTINGS`;
+  every other parameter its default; HEASoft's batch settings `HEADASNOQUERY`, `HEADASPROMPT=/dev/null`,
+  [scripting](https://heasarc.gsfc.nasa.gov/lheasoft/scripting.html)) on a stored NICER download (`raw`,
+  acquire's record): the download is staged into a temporary folder, removed afterwards; a production
+  folder holds the ObsID folder's `xti/event_cl/ni<obsid>_0mpu7_cl.evt` and
+  `auxil/ni<obsid>.mkf` as links, and `nicerl3-spect` runs from a folder of its own where a link named
+  `<obsid>` reaches it, as the threads run it, so its scripts name files `<obsid>/xti/event_cl/...`.
+  What it wrote (not the links) is stored as the product `spect/<obsid>/<short hash>/` in the `nicer`
+  bucket at `xti/event_cl/...` (`TOOL`, `ALGORITHM_VERSION` "1", `KIND` "spect"). The recipe's settings
+  are `SETTINGS`, the HEASoft release (`fversion`) and the SHA-256 of the CALDB's NICER index
+  (`$CALDB/data/nicer/xti/caldb.indx`), so a new release or calibration is a new product. Returns
+  `{"obsid", "record", "made", "files", "stdout", "exit_code"}`, `stdout` ending in a line naming the
+  product's record. A run ending with a non-zero status raises `RuntimeError` naming it and its output
+  (218: no usable spectrum or response, e.g. no good exposure); nothing is stored. Bounded by
+  `SPECT_TIMEOUT_S` (3000 s); call ceiling 3600 s (`tool_config.yaml`).
+- **Known gap** (accepted by main 2026-11-30): an observation processed by NICERDAS before v010 (e.g.
+  4690010101, `V008c`) has no `FPM_SEL` extension in its cleaned events, so `nicerarf` fails
+  ("column INDEF not found"); it needs `nicerl2` reprocessing, which reads `xti/event_uf/`, `xti/hk/` and
+  the geomagnetic data `acquire` does not fetch.
 
-#### `NICER.arf(obs, obs_dir)`
-Locates the ARF file (`*mpu7.arf`).
-**Returns** `str`.
+**In `load_data`** (the threads' load order): data, response, ARF, then the background: a static file
+(checked by `check_scorpeon_file`) as the spectrum's background, or the SCORPEON model (`xspec_help.load_scorpeon`): `nicer_bkgspect` set to
+the spectrum's index and the script executed with `from xspec import *`'s names, from a folder beside
+the staged product (`.<hash>.nicerl3/`) where a link named `<obsid>` reaches it ("you must run both from
+the same working directory"). The script defines two models as XSPEC sources of their own, source 99
+`nxb` (non-X-ray background and noise peak) and source 98 `sky` (X-ray sky), with their responses (background RMF; RMF
+and sky ARF) on that spectrum and their a priori values, ranges and frozen flags; the source model stays
+source 1 (`Model(...)` leaves them alone). XSPEC keeps such a model only for the data group of a
+spectrum holding its source's response, so other instruments' groups carry no background parameters; a
+second NICER spectrum's script sets its own group and leaves the first's (both checked on 6643010101).
+The spectrum then fits with cstat (`Fit.statMethod = "cstat <n>"`, that spectrum alone; the thread:
+"Use the Poisson statistics ("cstat" or "pgstat")", and pgstat needs a background spectrum; user ruling
+2026-11-30), named in a printed line. Then the noticed range, and, per the thread, for a range
+starting at or above 0.5 keV the noise norm, `lhb_em` and `gal_nh` are frozen, at or above 1.0 keV also
+`halo_em` (`xspec_help.freeze_scorpeon_low_energy`, `SCORPEON_LOW_ENERGY`), named in a printed line;
+the default range, the thread's 0.22–15 keV, freezes nothing. The thread's "ignore bad" is the noticed
+range here: PyXspec 6.37.1 refuses the per-spectrum `ignore("bad")` of `nicerl3-spect`'s own load script
+("Invalid ignore/notice string: 1:bad"), and `AllData.ignore("bad")` would reach every instrument.
+**XSPEC model data:** the SCORPEON sky model's halo and local hot bubble are apec plasmas; HEASoft 6.37
+ships no model data files (`ftgetmodeldata` help), and without the apec files (`ftgetmodeldata
+modelname=apec modelversion=latest`, 1.3 GB) every evaluation prints "Cannot find any APEC files" and the
+fit stalls. Installed 2026-11-30 (user ruling) into `$HEADAS/spectral/modelData`: apec 3.1.3 (coco, line,
+nei_comp, nei_line) and 3.1.0 (eigen, ionbal), 1.31 GB, each SHA-256 as `spectral/manager/modelDataFiles.csv`
+lists it.
+**Validated 2026-11-30** on NICER 6643010101 (Cyg X-1, 4746.5 s; acquire `raw/6643010101/44c8810b`,
+`nicer_spect` `spect/6643010101/6307662d.3`, both through `store produce`): `tbabs*(diskbb+nthcomp)`, `kT_e`
+50 keV frozen, cstat. 1–10 keV, SCORPEON parameters frozen at their a priori values: C 7354.4 / 150,
+`Gamma` 2.815 ± 0.006; the archive's static SCORPEON v22 file: pgstat 7397.8 / 150, `Gamma` 2.812 ± 0.006;
+predicted background 0.3905 ct/s (model) vs 0.3902 ct/s (archive file), data 10364 ct/s. With the
+SCORPEON parameters free as the script sets them, `cor_norm` ends at its lower limit (3.327; a priori
+3.914) and `trel_norm` at 0 (a priori 5.954), and XSPEC pegs `Gamma` at its start ("zero alpha-matrix
+diagonal element"): C 12390.9 / 147 at 1–10 keV, 154535.8 / 204 at 0.22–15 keV. Cause (main's
+investigation): XSPEC 13.0's analytic gradient; with `xset DISABLE_ANALYTIC_GRAD yes`, now set by
+`envs/xspec/boot.py` for every analyst session, the free fit converges through `store produce`: 1–10 keV
+C 7285.0 / 147, `Gamma` 2.8826 ± 0.0099, `nH` 0.614, with `cor_norm` at its lower limit (3.327), `trel_norm`
+0 and `leel_norm` 1120 (its range is wide by design: the thread leaves LEEL free); 0.22–15 keV C 126787.4 /
+204, `Gamma` 3.271 ± 0.004 (frozen SCORPEON 127204.7 / 210; archive static file 125279.3 / 210). The
+real-data test runs the boot file and asks the fit to converge.
+**Host gap** (main, 2026-11-30): this change edits `tests/test_outputs.py` (its staging), so the CI
+pipeline counts its `cygx1_ixpe`/`cygx1_nustar` data tests as the change's; those data sets are absent on
+this host, so `layer_b.data` fails here until they are placed. `free_parameters` names a named model's
+parameters `<model>:<component>.<parameter>` (`nxb:niscorpv23_nxb.cor_norm`), so the fit tools report
+the background parameters fitted with the source.
 
 ---
 
@@ -705,13 +786,14 @@ under `figures`. `plot_fit` appends `.png` to a name without it; `plot_iqu` drop
 | Tool | Output argument | Default name | Returned |
 |---|---|---|---|
 | `group_pha` | `outfile` (file) | `grouped.pha` | `products`: the grouped PHA |
+| `nicer_spect` | — (a store product) | — | `record` of the product `spect/<obsid>/...` |
 | `fit_tbfeo_hss` | `log_path` (file) | `fit_tbfeo_hss.log` | `products`: the fit log; `fit_stat`, `dof`, `free` |
 | `run_fit` | `log_path` (file) | `run_fit.log` | `products`: the fit log; `fit_stat`, `dof`, `stat_per_dof`, `free` |
 | `plot_fit` | `save_path` (file) | `fit.png` | `figures`: one PNG |
 | `plot_iqu` | `save_path_prefix` (prefix) | `iqu` | `figures`: `<prefix>_DU<n>.png` per DU |
 
 `load_data` reads the data store: its `ixpe`, `nicer` and `nustar` arguments are records (kind
-`record`), staged into the working folder's `staged/` and checked; it tags the NICER and NuSTAR
+`record`), staged into a temporary folder kept for the session and checked; it tags the NICER and NuSTAR
 copies (`XFLT0001 = 'Stokes:0'`) so XSPEC tells them from IXPE Stokes spectra; the stored objects stay
 as they are.
 
@@ -723,7 +805,9 @@ summary goes to the log only), `$products` log (the fit log mixes fitted values 
 constants). `xspec_status`: statistics, `/n_spectra` (`AllData.nSpectra`) and `/n_groups` measured,
 `/model_expression` constant, `$stdout` measured. `plot_fit`, `plot_iqu`:
 `$stdout` and `$products` log (a figure carries no value). `group_pha`: `$stdout` log, `$products`
-measured.
+measured. `nicer_spect`: `/obsid` (read from the stored product's listing), `/record`, `/made`, `/files`
+measured, `$stdout` log (`nicerl3-spect`'s own output); it declares `writes: ["db"]` and
+`algorithm_version` "1".
 
 **Declared defaults.** Every code value that shapes a result is an argument with a manifest
 `default` equal to the function's signature default (`tests/test_manifest.py` reads both from the
@@ -856,3 +940,22 @@ Instrumental background rejection follows the method described in [Di Marco et a
   session holds (it overwrote spectrum 1 and data group 1). Ungated tests on a faked spectrum
   (`dummyrsp` + `fakeit`): the mark, `free_parameters`, `run_fit`, `xspec_status`, a linked parameter,
   the start refusal, `set_start`'s order; each tool's returned keys checked against its declared roles.
+- 2026-11-30 — **NICER: SCORPEON, the archive's layout** (user rulings). `NICER.py`: `pha`/`rmf`/`arf`
+  (globs in `xti/event_cl/`) replaced by `names`/`products` (nicerl3-spect's default names, in
+  `xti/event_cl/` or the archive's `xti/products/`, either background form) and the new tool
+  `nicer_spect` (manifest entry, `writes`, `algorithm_version` "1", call ceiling 3600 s): `nicerl3-spect`
+  with the SCORPEON model script in PyXspec form on a stored download, stored as kind `spect`.
+  `load_data`'s `nicer` takes that product (or a raw download's archive products); the SCORPEON model
+  attaches by `load_scorpeon`, and the thread's low-energy freezes apply (`freeze_scorpeon_low_energy`).
+  `free_parameters` reports named models' parameters (`nxb:`, `sky:`). `NICER/nicer_red.sh`: SCORPEON
+  script form, `ufafile=NONE`, no hardcoded HEASoft or CALDB paths. NICER CALDB installed on this host
+  (`goodfiles_nicer_xti_20240206`). Tests: `test_staged_layout.py` (the products' paths and refusals,
+  `observation`), `test_nicer_spect.py` (a stand-in `nicerl3-spect` through the CI store).
+- 2026-11-30 — CI pipeline and stateless review (`auto_research/tmp_review_nicer_scorpeon.md`), user
+  rulings: a SCORPEON spectrum fits with cstat (set per spectrum by `load_data`); `nicer_erange`
+  defaults to the thread's 0.22–15 keV and is refused outside `NICER.BAND`; a static background must be a
+  SCORPEON one (`check_scorpeon_file`). `nicer_spect` stages into a temporary folder (its `staged`
+  argument removed) and prints the stored record; `load_data` stages into a temporary folder by default;
+  `_models` re-raises any XSPEC error but a group's missing named model; background RMF `_bg.rmf`; `/obsid`
+  measured. Tests: the manifest entry against the code, the static-file check, the range refusal, the
+  failed run storing nothing, two NICER spectra and the freezes in the real-data test.

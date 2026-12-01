@@ -1,6 +1,7 @@
 import contextlib
 import io
 import os
+import tempfile
 import numpy as np
 import matplotlib.pyplot as plt
 from astropy.io import fits
@@ -78,7 +79,7 @@ def load_data(
     nicer: dict | list | None = None,
     nustar: dict | list | None = None,
     ixpe_erange: list[float] = [2.0, 8.0],
-    nicer_erange: list[float] = [1.0, 10.0],
+    nicer_erange: list[float] = [0.22, 15.0],
     nustar_erange: list[float] = [4.0, 50.0],
     nustar_use_bkg: bool = False,
     clear_existing: bool = True,
@@ -119,9 +120,15 @@ def load_data(
         PHA1 files per detector unit (found by ``red_ixpe.spectra`` anywhere
         in the product), one record per ObsID in *epoch* order.  Required when ``'IXPE'`` is in *epoch*.
     nicer : dict or list or None
-        The record(s) of the product(s) holding each NICER ObsID's reduced
-        spectrum, background, RMF and ARF (``xti/event_cl/``), in *epoch* order.
-        Required when ``'NICER'`` is in *epoch*.
+        The record(s) of the product(s) holding each NICER ObsID's spectrum,
+        responses and background, in *epoch* order: ``nicer_spect``'s product
+        (``nicerl3-spect``'s outputs in ``xti/event_cl/``, the SCORPEON model
+        script) or an archive download whose ``xti/products/`` holds the
+        archive's own (a static SCORPEON background file); ``NICER.products``
+        finds them.  The SCORPEON model attaches by :func:`load_scorpeon`, the
+        spectrum fits with cstat, and :func:`freeze_scorpeon_low_energy` applies
+        the thread's freezes; a static file must be a SCORPEON one
+        (``NICER.check_scorpeon_file``).  Required when ``'NICER'`` is in *epoch*.
     nustar : dict or list or None
         The record(s) of the product(s) holding each NuSTAR ObsID's grouped
         spectra, backgrounds, RMFs and ARFs (``products/``), in *epoch* order.
@@ -129,7 +136,10 @@ def load_data(
     ixpe_erange : list[float]
         [lo, hi] energy range in keV to *notice* for IXPE (default 2–8 keV).
     nicer_erange : list[float]
-        [lo, hi] energy range in keV to *notice* for NICER (default 1–10 keV).
+        [lo, hi] energy range in keV to *notice* for NICER (default 0.22–15
+        keV, the NICER thread's recommended range, all the channels
+        ``nicerl3-spect`` marks good); a range outside ``NICER.BAND``
+        (0.22–15.01 keV) raises :class:`ValueError`.
     nustar_erange : list[float]
         [lo, hi] energy range in keV to *notice* for NuSTAR (default 4–50 keV).
         The three defaults equal the manifest's declared defaults (a test reads both), so a call
@@ -146,7 +156,8 @@ def load_data(
         If True, print file paths and per-instrument loading summaries.
     staged : str or None
         The folder records are staged into (``storelib.stage_in``); default
-        ``staged/`` in the working folder.  NICER and NuSTAR copies are
+        a new temporary folder (``load_data-staged-*``), kept for the session,
+        whose files XSPEC and the mark read.  NICER and NuSTAR copies are
         writable: their spectra's ``XFLT0001`` keyword is set in the copy.
 
     Returns
@@ -184,7 +195,12 @@ def load_data(
     import NICER as _NICER
     import NuSTAR as _NuSTAR
 
-    staged = staged or os.path.join(os.getcwd(), 'staged')
+    if 'NICER' in epoch:
+        lo, hi = nicer_erange
+        if not _NICER.BAND[0] <= lo < hi <= _NICER.BAND[1]:
+            raise ValueError(f'nicer_erange: notice a range within {_NICER.BAND[0]}-{_NICER.BAND[1]} keV, the '
+                             f'channels nicerl3-spect marks good (its noticerange 22:1500); got {nicer_erange}')
+    staged = staged or tempfile.mkdtemp(prefix='load_data-staged-')
     folders = {inst: _staged_folders(inst, epoch.get(inst) or [], records, staged, read_only=(inst == 'IXPE'))
                for inst, records in (('IXPE', ixpe), ('NICER', nicer), ('NuSTAR', nustar)) if inst in epoch}
 
@@ -236,20 +252,39 @@ def load_data(
         elif inst == 'NICER':
             result['NICER'] = {}
             for obs, folder in zip(epoch['NICER'], folders['NICER']):
-                src, bkg = _NICER.pha(obs, folder, chatter=chatter)
-                f_rmf = _NICER.rmf(obs, folder, chatter=chatter)
-                f_arf = _NICER.arf(obs, folder, chatter=chatter)
+                found = _NICER.products(obs, folder)
+                bkg_file = found['background'].get('file')
+                if chatter:
+                    print(f'NICER {obs} products: {found}')
 
-                for f in (src, bkg):
+                for f in filter(None, (found['pha'], bkg_file)):
                     with fits.open(f, mode='update') as hdul:
                         hdul['SPECTRUM'].header['XFLT0001'] = 'Stokes:0'
 
-                AllData(f'{grp}:{spec_index} {src}')
-                AllData(spec_index).background = bkg
-                AllData(spec_index).response = f_rmf
-                AllData(spec_index).response.arf = f_arf
+                # The SCORPEON threads' load order: data, response, ARF, then the background. Their
+                # "ignore bad" drops the channels nicerl3-spect flags outside its noticerange (0.22-15.01
+                # keV); nicer_erange notices the range here (PyXspec 6.37.1 refuses the load script's
+                # per-spectrum ignore("bad"), and AllData.ignore("bad") would reach every instrument).
+                AllData(f'{grp}:{spec_index} {found["pha"]}')
+                AllData(spec_index).response = found['rmf']
+                AllData(spec_index).response.arf = found['arf']
+                if bkg_file:
+                    _NICER.check_scorpeon_file(bkg_file)
+                    AllData(spec_index).background = bkg_file
+                else:
+                    load_scorpeon(found['background']['script'], spec_index, obs)
+                    # The thread: "Use the Poisson statistics ("cstat" or "pgstat") during fitting"; cstat
+                    # for this spectrum alone (pgstat needs a background spectrum; IXPE's Q and U keep chi).
+                    Fit.statMethod = f'cstat {spec_index}'
+                    print(f'NICER {obs}: spectrum {spec_index} fits with cstat (Poisson), as the NICER '
+                          'thread advises for a SCORPEON background model')
                 AllData(spec_index).ignore(
                     f'**-{nicer_erange[0]} {nicer_erange[1]}-**')
+                if not bkg_file:
+                    frozen = freeze_scorpeon_low_energy(spec_index, nicer_erange[0])
+                    if frozen:
+                        print(f'NICER {obs}: SCORPEON parameters frozen below {nicer_erange[0]} keV '
+                              f'(the NICER thread\'s rule): {", ".join(frozen)}')
                 result['NICER'][obs] = {'mpu7': [spec_index]}
                 if chatter:
                     print(f'Loaded NICER {obs}: group {grp}, spec {spec_index}')
@@ -316,6 +351,67 @@ def load_data(
     return result
 
 
+#: SCORPEON parameters to freeze when the low energies are ignored, by the lowest energy noticed (keV):
+#: "If you ignore 0.5 keV and below, freeze the noise_norm, lhb_em and gal_nh parameters. If you ignore
+#: 1.0 keV and below, also freeze the halo_em parameter" (NICER thread "Using SCORPEON Models in XSPEC",
+#: https://heasarc.gsfc.nasa.gov/docs/nicer/analysis_threads/scorpeon-xspec/). ``(model name, component
+#: suffix, parameter)``: the background script names its models ``nxb`` and ``sky`` and its components
+#: ``niscorpv<NN>_<suffix>``; ``noise_norm`` is the noise component's ``norm``.
+SCORPEON_LOW_ENERGY = ((0.5, (('nxb', '_noise', 'norm'), ('sky', '_sky', 'lhb_em'), ('sky', '_sky', 'gal_nh'))),
+                       (1.0, (('sky', '_sky', 'halo_em'),)))
+
+
+def load_scorpeon(script: str, spec_index: int, obs: str) -> None:
+    """Attach the SCORPEON background model of NICER ObsID *obs* (the PyXspec script ``nicerl3-spect``
+    wrote with ``bkgformat=script outlang=python``) to XSPEC spectrum *spec_index*, as the NICER
+    threads load it: ``nicer_bkgspect`` set to the spectrum, then the script executed from the folder
+    ``nicerl3-spect`` ran from (help ``nicerl3-spect``, "Python Usage": ``exec(open(...).read())``
+    after ``from xspec import *``; scorpeon-xspec: "You must run both from the same working
+    directory"). The script names its files ``<obsid>/xti/event_cl/...``; *script* lies in the ObsID
+    folder's ``xti/event_cl/``, which a link named *obs* reaches from that folder. The script defines
+    the background models as XSPEC sources of their own (``nxb``, ``sky``) and sets their a priori
+    values, ranges and frozen flags; the source model stays source 1."""
+    import xspec
+
+    obs_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(script))))
+    run_dir = os.path.join(os.path.dirname(obs_dir), f'.{os.path.basename(obs_dir)}.nicerl3')
+    os.makedirs(run_dir, exist_ok=True)
+    link = os.path.join(run_dir, obs)
+    if not os.path.islink(link):
+        os.symlink(obs_dir, link, target_is_directory=True)
+    names = {k: getattr(xspec, k) for k in dir(xspec) if not k.startswith('_')}
+    names['nicer_bkgspect'] = spec_index
+    with open(script, encoding='utf-8') as fh:
+        code = compile(fh.read(), script, 'exec')
+    here = os.getcwd()
+    os.chdir(run_dir)
+    try:
+        exec(code, names)
+    finally:
+        os.chdir(here)
+
+
+def freeze_scorpeon_low_energy(spec_index: int, lowest_kev: float) -> list[str]:
+    """Freeze the SCORPEON parameters of spectrum *spec_index*'s data group that the NICER threads
+    freeze when the energies at and below 0.5 or 1.0 keV are ignored (:data:`SCORPEON_LOW_ENERGY`),
+    for a noticed range starting at *lowest_kev*. Returns the parameters frozen, ``<model>:<component>.
+    <parameter>``; a parameter the model lacks raises :class:`ValueError`."""
+    group = AllData(spec_index).dataGroup
+    frozen = []
+    for edge, params in SCORPEON_LOW_ENERGY:
+        if lowest_kev < edge:
+            continue
+        for model, suffix, name in params:
+            m = AllModels(group, model)
+            comps = [c for c in m.componentNames if c.endswith(suffix) and name in getattr(m, c).parameterNames]
+            if len(comps) != 1:
+                raise ValueError(f'the SCORPEON model {model} holds no one component *{suffix} with {name}: '
+                                 f'{m.componentNames}')
+            getattr(getattr(m, comps[0]), name).frozen = True
+            frozen.append(f'{model}:{comps[0]}.{name}')
+    return frozen
+
+
 def session_mark() -> str:
     """A hash of the data the XSPEC session holds: for each loaded spectrum, in index order, its
     data group, noticed channels, and the bytes of its spectrum, background, RMF and ARF files (a
@@ -366,21 +462,41 @@ def _fitted(p) -> dict:
     return {'value': p.values[0], 'sigma': p.sigma}
 
 
+def _models(dg: int) -> list:
+    """The models of data group *dg*, each with the prefix its parameters are named by: the unnamed
+    source model (no prefix), then each named model of another source the group holds (``<name>:``, the
+    notation XSPEC uses, e.g. a NICER spectrum's SCORPEON background ``nxb:`` and ``sky:``), in source
+    order (``AllModels.sources``)."""
+    out = [(AllModels(dg), '')]
+    for _source, name in sorted(AllModels.sources.items()):
+        if not name:
+            continue
+        try:
+            out.append((AllModels(dg, name), f'{name}:'))
+        except Exception as exc:
+            # XSPEC keeps a named model only for the groups holding a spectrum with a response for its
+            # source (a SCORPEON model: its NICER spectrum's group alone).
+            if 'No model object exists' not in str(exc):
+                raise
+    return out
+
+
 def free_parameters() -> dict:
     """Every free parameter of the session at its best fit, ``{"model": {data group: {
     "<component>.<parameter>": {"value", "sigma"}}}, "response": {spectrum: {"gain.<parameter>":
-    {"value", "sigma"}}}}`` (groups and spectra as text): the model's parameters and each spectrum's
-    gain parameters while its gain is on (``Response.gain.isOn``); a parameter is free when it is
-    neither frozen nor linked."""
+    {"value", "sigma"}}}}`` (groups and spectra as text): the source model's parameters, a named
+    model's as ``<name>:<component>.<parameter>`` (a NICER spectrum's SCORPEON background, ``nxb:``
+    and ``sky:``, :func:`_models`), and each spectrum's gain parameters while its gain is on
+    (``Response.gain.isOn``); a parameter is free when it is neither frozen nor linked."""
     free = {'model': {}, 'response': {}}
     for dg in range(1, AllData.nGroups + 1):
-        m = AllModels(dg)
-        for comp in m.componentNames:
-            component = getattr(m, comp)
-            for name in component.parameterNames:
-                p = getattr(component, name)
-                if not p.frozen and not p.link:
-                    free['model'].setdefault(str(dg), {})[f'{comp}.{name}'] = _fitted(p)
+        for model, prefix in _models(dg):
+            for comp in model.componentNames:
+                component = getattr(model, comp)
+                for name in component.parameterNames:
+                    p = getattr(component, name)
+                    if not p.frozen and not p.link:
+                        free['model'].setdefault(str(dg), {})[f'{prefix}{comp}.{name}'] = _fitted(p)
     for i in range(1, AllData.nSpectra + 1):
         gain = AllData(i).response.gain
         if gain.isOn:
@@ -651,9 +767,10 @@ def group_pha(pha, member, outfile, e_edges, staged=None):
 
     *pha* is a product's record (``{store, bucket, key, version_id}``, its key
     ending in ``recipe.json``) as the data catalog lists it; the product is
-    staged below *staged* (default ``group_pha_staged/`` in the working folder,
-    apart from :func:`load_data`'s ``staged/``, whose NICER and NuSTAR copies
-    it edits; the store's ``storelib.stage_in``, every file checked against
+    staged below *staged* (default a new temporary folder, ``group_pha-staged-*``,
+    kept: the grouped copy names its response there; apart from
+    :func:`load_data`'s staged copies, whose NICER and NuSTAR copies it edits;
+    the store's ``storelib.stage_in``, every file checked against
     its recorded hash, read-only) and *member*, the file's path inside the product (e.g.
     ``event_l2/<name>_src_pha1q.fits``, one of the files its ``recipe.json``
     lists), is grouped by :func:`group_pha_file`, so a response or background
@@ -668,7 +785,7 @@ def group_pha(pha, member, outfile, e_edges, staged=None):
     import json
     import posixpath
 
-    folder = storelib.stage_in(record, staged or os.path.join(os.getcwd(), 'group_pha_staged'))[0]
+    folder = storelib.stage_in(record, staged or tempfile.mkdtemp(prefix='group_pha-staged-'))[0]
     # The product's own files, as its recipe.json lists them (stage_in checked each against it): a file
     # lying in the staged folder that the product does not list is no member.
     listing = json.loads((folder / 'recipe.json').read_text(encoding='utf-8'))['objects']

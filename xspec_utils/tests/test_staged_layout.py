@@ -16,13 +16,54 @@ def _touch(path: Path) -> str:
     return str(path)
 
 
-def test_nicer_files_are_found_in_the_observation_folder(tmp_path):
-    obs = "4690010101"
-    cl = tmp_path / "xti/event_cl"
-    src, bkg = _touch(cl / f"ni{obs}mpu7_sr.pha"), _touch(cl / f"ni{obs}mpu7_bg.pha")
-    rmf, arf = _touch(cl / f"ni{obs}mpu7.rmf"), _touch(cl / f"ni{obs}mpu7.arf")
-    assert NICER.pha(obs, str(tmp_path)) == (src, bkg)
-    assert (NICER.rmf(obs, str(tmp_path)), NICER.arf(obs, str(tmp_path))) == (rmf, arf)
+def _nicer(folder: Path, obs: str, *kinds: str) -> dict:
+    """nicerl3-spect's outputs of ``obs`` under their default names in ``folder``, one file per kind."""
+    return {k: _touch(folder / NICER.names(obs)[k]) for k in kinds}
+
+
+def test_nicer_spect_outputs_with_the_scorpeon_model_are_found_where_nicerl3_spect_writes_them(tmp_path):
+    obs = "6643010101"
+    made = _nicer(tmp_path / "xti/event_cl", obs, "pha", "rmf", "arf", "sky_arf", "bkg_rmf", "bkg_script")
+    _touch(tmp_path / "xti/event_cl" / f"ni{obs}_0mpu7_cl.evt")
+    assert made["pha"].endswith(f"xti/event_cl/ni{obs}mpu7_sr.pha") and made["bkg_script"].endswith("mpu7_bg.py")
+    assert NICER.products(obs, str(tmp_path)) == {
+        "folder": str(tmp_path / "xti/event_cl"), "pha": made["pha"], "rmf": made["rmf"], "arf": made["arf"],
+        "background": {"script": made["bkg_script"]}}
+
+
+def test_the_archives_own_products_with_a_static_background_are_found_in_xti_products(tmp_path):
+    obs = "6643010101"
+    made = _nicer(tmp_path / "xti/products", obs, "pha", "rmf", "arf", "sky_arf", "bkg_file")
+    _touch(tmp_path / "xti/event_cl" / f"ni{obs}_0mpu7_cl.evt")   # the cleaned events alone: no spectrum
+    assert NICER.products(obs, str(tmp_path)) == {
+        "folder": str(tmp_path / "xti/products"), "pha": made["pha"], "rmf": made["rmf"], "arf": made["arf"],
+        "background": {"file": made["bkg_file"]}}
+
+
+@pytest.mark.parametrize("layout, said", [
+    ({}, "no spectrum ni6643010101mpu7_sr.pha in"),
+    ({"xti/event_cl": ("pha", "rmf", "arf", "bkg_file"), "xti/products": ("pha", "rmf", "arf", "bkg_file")},
+     "both"),
+    ({"xti/event_cl": ("pha", "arf", "bkg_file")}, "lacks ni6643010101mpu7.rmf"),
+    ({"xti/event_cl": ("pha", "rmf", "arf", "bkg_rmf", "bkg_script")}, "lacks ni6643010101mpu7_sk.arf"),
+    ({"xti/event_cl": ("pha", "rmf", "arf", "sky_arf", "bkg_rmf", "bkg_script", "bkg_file")},
+     "holds both the SCORPEON model"),
+    ({"xti/event_cl": ("pha", "rmf", "arf")}, "holds neither of the SCORPEON model"),
+])
+def test_nicer_products_a_folder_cannot_be_read_as_say_where_and_why(tmp_path, layout, said):
+    for sub, kinds in layout.items():
+        _nicer(tmp_path / sub, "6643010101", *kinds)
+    with pytest.raises(ValueError, match=said):
+        NICER.products("6643010101", str(tmp_path))
+
+
+@pytest.mark.parametrize("key, bucket", [
+    ("raw/6643010101/abcd1234/recipe.json", "ixpe"),
+    ("raw/6643010101/abcd1234/xti/event_cl/ni6643010101_0mpu7_cl.evt", "nicer")])
+def test_nicer_spect_takes_only_a_product_of_the_nicer_bucket(key, bucket):
+    record = {"store": "db", "bucket": bucket, "key": key, "version_id": "v"}
+    with pytest.raises(ValueError, match="pass the record of a NICER archive download"):
+        NICER.observation(record)
 
 
 def test_nustar_files_are_found_in_the_observation_folder(tmp_path):
@@ -76,3 +117,38 @@ def test_load_data_refuses_records_it_cannot_match_to_the_epoch(tmp_path, record
 
     with pytest.raises(ValueError, match=said):
         xspec_help.load_data({"IXPE": ["01002901"], "STATE": "test"}, ixpe=records, staged=str(tmp_path))
+
+
+def _background_file(path: Path, **keys: str) -> str:
+    """A background spectrum whose SPECTRUM header holds ``keys``."""
+    from astropy.io import fits
+
+    spectrum = fits.BinTableHDU.from_columns([fits.Column(name="CHANNEL", format="J", array=[0, 1])],
+                                             name="SPECTRUM")
+    for key, value in keys.items():
+        spectrum.header[key] = value
+    fits.HDUList([fits.PrimaryHDU(), spectrum]).writeto(path)
+    return str(path)
+
+
+def test_a_static_background_loads_only_when_scorpeon_made_it(tmp_path):
+    scorpeon = _background_file(tmp_path / "scorpeon.pha", FKSRC098="niscorpv22_sky + niscorpv22_swcx",
+                                FKSRC099="niscorpv22_nxb + niscorpv22_noise")
+    NICER.check_scorpeon_file(scorpeon)
+    other = _background_file(tmp_path / "other.pha", HDUCLAS2="BKG")
+    with pytest.raises(ValueError, match="is no SCORPEON background spectrum: its header names no FKSRC keyword"):
+        NICER.check_scorpeon_file(other)
+    fake = _background_file(tmp_path / "fake.pha", FKSRC001="powerlaw")
+    with pytest.raises(ValueError, match="FKSRC001='powerlaw'"):
+        NICER.check_scorpeon_file(fake)
+
+
+@pytest.mark.parametrize("erange", [[0.1, 10.0], [1.0, 16.0], [5.0, 2.0]])
+def test_load_data_refuses_a_nicer_range_beyond_the_channels_nicerl3_spect_marks_good(tmp_path, erange):
+    from xspec_utils.lib import xspec_help
+
+    record = {"store": "db", "bucket": "nicer", "key": "spect/6643010101/abcd1234/recipe.json", "version_id": "v"}
+    with pytest.raises(ValueError, match="nicer_erange: notice a range within 0.22-15.01 keV"):
+        xspec_help.load_data({"NICER": ["6643010101"], "STATE": "test"}, nicer=[record], nicer_erange=erange,
+                             staged=str(tmp_path))
+    assert not any(tmp_path.iterdir()), "refused before staging"

@@ -28,8 +28,9 @@ __all__ = ["acquire", "TOOL", "ALGORITHM_VERSION", "KIND"]
 TOOL = "research_toolkit.heasarc_utils.acquire"
 #: Bumped whenever what a download stores changes (the manifest's ``algorithm_version``): "2" stored of an
 #: IXPE observation only what a level-2 analysis reads (``heasarc.IXPE_FETCH``); "3" stores of every mission
-#: only what its analysis reads (``heasarc.NICER_FETCH``, ``heasarc.NUSTAR_FETCH``).
-ALGORITHM_VERSION = "3"
+#: only what its analysis reads (``heasarc.NICER_FETCH``, ``heasarc.NUSTAR_FETCH``); "4" stores of NICER the
+#: cleaned events without the ufa events (SCORPEON, not 3C50, is the toolkit's NICER background).
+ALGORITHM_VERSION = "4"
 #: The product kind of an archive download.
 KIND = "raw"
 #: How long a download may hold its claim (seconds): above the tool's call timeout ceiling (5 h,
@@ -45,8 +46,8 @@ def acquire(obsid: str, mission: str, *, host: str | None = None, chatter: bool 
     states the archive's processing and public date), then stores the observation as the product
     ``raw/<obsid>/<short hash>/`` in the mission's bucket of the store the process's keys reach (``storelib.store_name``):
     the files the mission's analysis reads (its profile's ``fetch`` patterns: IXPE ``event_l2/``,
-    ``auxil/``, a README, the ``hk/`` attitude and orbit files; NICER ``xti/event_cl/``, ``auxil/``,
-    ``xti/products/``; NuSTAR ``event_cl/``, ``auxil/``, the ``hk/`` FPM and OBEB housekeeping) streamed file
+    ``auxil/``, a README, the ``hk/`` attitude and orbit files; NICER the cleaned events of ``xti/event_cl/``,
+    ``auxil/``, ``xti/products/``; NuSTAR ``event_cl/``, ``auxil/``, the ``hk/`` FPM and OBEB housekeeping) streamed file
     by file into a temporary folder in the working folder, gunzipped, checked to hold the
     representative level-2 event, and uploaded file by file with the ObsID folder's own layout
     (``event_l2/...``). When the store already holds this recipe, nothing is downloaded.
