@@ -102,7 +102,9 @@ Facts the live runs pinned down (don't "fix" them back):
   longest NICER exposure) 8.04 of 11.22; NuSTAR 30702017002 2.03 of 4.31, 80902318002 1.92 of 4.09,
   10002008001 0.41 of 1.06.
 - **The download** streams each selected file from the host asked for, one 1 MiB block in memory at a
-  time, to `<path>.part`, renamed once its `Content-Length` is met: `heasarc` (the default,
+  time, to `<path>.part`, renamed once complete: an HTTP answer must state its `Content-Length` and
+  meet it, or come chunked (http.client checks the framing); the folder index pages are read the same
+  way (at most 4 MiB each). Hosts: `heasarc` (the default,
   `https://heasarc.gsfc.nasa.gov/FTP/<path>`), `aws` (the S3 bucket `nasa-heasarc` over HTTPS, "Simply
   replace the beginning of the traditional access URL with the AWS S3 bucket address",
   [HEASARC](https://heasarc.gsfc.nasa.gov/docs/archive/cloud.html)) or `sciserver` (the archive
@@ -113,13 +115,20 @@ Facts the live runs pinned down (don't "fix" them back):
 - **Time limits:** a read that waits `heasarc.STALL_S` (300 s) for a byte fails the call naming the
   file ("stalled"); the whole download has `timeout_s` (`heasarc.TIMEOUT_S`, 14400 s: the largest
   selection seen, 8.0 GB, at 1 MB/s takes ~8,000 s, and 10 GiB ~10,700 s; this host fetched at 1.06 MB/s
-  from HEASARC and 1.8 MB/s from S3 on 2026-11-30), checked as each block arrives; the call ceiling
+  from HEASARC and 1.8 MB/s from S3 on 2026-11-30), listing included, checked as each block arrives; the
+  call ceiling
   (18000 s) adds an hour to gunzip and store; the claim's lease (6 h) outlives the call.
 - **Known issues** (accepted 2026-11-29): IXPE component event files (`event_l2/..._evt2_vNN_cNN.fits`,
   e.g. 02007899) fail the level-2 matcher (`_IXPE_BASE_EVT`), and `xspec_utils`' `red_ixpe` globs miss
   them too; the listing always reads HEASARC's HTTPS index whatever the download host, so a HEASARC
-  outage, or a reprocessing between listing and download, fails the call loudly. A transfer is not
-  retried: a dropped connection fails the call, and the next call downloads every file again.
+  outage, or a reprocessing between listing and download, fails the call loudly. Accepted 2026-11-30
+  (stateless review): a transfer is not retried or resumed (a dropped connection fails the call, and the
+  next call downloads every file again; both hosts answer `Accept-Ranges: bytes`); a DNS lookup, a
+  second address tried after a dead first one (HEASARC has an IPv6 and an IPv4 address, each given the
+  stall bound) and a read on a hung SciServer mount are bounded only by the call ceiling; with
+  `host="aws"` the list comes from HEASARC and the bytes from S3, whose copy can lag a reprocessing that
+  keeps file names (only the level-2 header's processing is checked); a non-gzip file answered with
+  another body (an HTML page) is stored as served (a gzip one fails its gunzip).
 
 ## Interfaces / Usage
 
@@ -325,3 +334,9 @@ only) check the selection of 01002901, 6643010101 and 30702017002 on the real ar
   and host on real file names, every needed file, 404, short answer, stall, budget, memory bound, the
   timeouts' fit; `live` listings of NICER 6643010101 and NuSTAR 30702017002 and a small file streamed
   from two hosts.
+- 2026-11-30 — Stateless review fixes: the folder index is read block by block under the download's
+  deadline (it could trickle past `timeout_s`); an HTTP answer stating no length and not chunked is
+  refused (a cut one could be stored whole); a file that does not gunzip, a malformed length, an
+  oversized index page fail as `HeasarcError` naming the file. Tests: a local HTTP server drives the real
+  opener (short, length-less, stalled, cut-chunked, non-gzip answers, a trickling index). Residuals in
+  Known issues.

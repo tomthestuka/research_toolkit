@@ -79,9 +79,9 @@ def acquire(obsid: str, mission: str, *, host: str | None = None, chatter: bool 
     ------
     heasarc.HeasarcError
         Unknown mission, ObsID not found, an archive folder other than the mission's, an archive
-        folder lacking a file the mission's profile needs (IXPE: each detector's attitude file), a
-        transfer that fails, stalls or outlasts ``timeout_s``, or a download that does not yield the
-        expected level-2 file. Nothing is stored on failure (the claim is
+        folder lacking a file the mission's profile needs (``heasarc.IXPE_NEED``, ``NICER_NEED``,
+        ``NUSTAR_NEED``), a transfer that fails, is cut short, stalls or outlasts ``timeout_s``, a file
+        that does not gunzip, or a download that does not yield the expected level-2 file. Nothing is stored on failure (the claim is
         given up with the reason).
     storelib.StoreError
         The store refused, or this process holds no store keys; ``storelib.ProductBusy`` while another

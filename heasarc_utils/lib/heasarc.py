@@ -31,6 +31,7 @@ import fnmatch
 import glob
 import gzip
 import http.client
+import io
 import math
 import os
 import posixpath
@@ -40,6 +41,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from html.parser import HTMLParser
@@ -183,8 +185,12 @@ def gunzip_tree(obs_dir: str) -> int:
     for gz in sorted(glob.glob(os.path.join(root, "**", "*.gz"), recursive=True)):
         dest = gz[:-3]                      # strip the trailing ".gz"
         part = dest + ".part"
-        with gzip.open(gz, "rb") as fin, open(part, "wb") as fout:
-            shutil.copyfileobj(fin, fout, length=_BLOCK)
+        try:
+            with gzip.open(gz, "rb") as fin, open(part, "wb") as fout:
+                shutil.copyfileobj(fin, fout, length=_BLOCK)
+        except (OSError, EOFError, zlib.error) as exc:  # cut short, not gzip, corrupt, or a full disk
+            raise HeasarcError(f"{os.path.relpath(gz, root)} could not be gunzipped ({exc!r}); nothing is "
+                               "stored") from exc
         os.replace(part, dest)
         os.remove(gz)
         count += 1
@@ -391,10 +397,17 @@ def _reaches(folder: str, pattern: str) -> bool:
     return len(wanted) > len(parts) and all(fnmatch.fnmatchcase(a, b) for a, b in zip(parts, wanted))
 
 
-def _get(url: str, timeout_s: float) -> str:
-    """The text of the page at ``url`` (the test seam for the archive's folder index)."""
-    with urllib.request.urlopen(url, timeout=timeout_s) as answer:
-        return answer.read().decode(answer.headers.get_content_charset() or "latin-1")
+def _get(url: str, timeout_s: float, deadline: float | None = None) -> str:
+    """The text of the page at ``url`` (the test seam for the archive's folder index), read one block at a
+    time like a file (:func:`_copy`), so the download's ``deadline`` bounds it too; at most 4 MiB (an
+    index page of the archive is a few kB)."""
+    page = io.BytesIO()
+    with _open(url, timeout_s) as answer:
+        try:
+            _copy(answer, page, deadline=deadline, limit=4 * 2**20)
+        except HeasarcError as exc:
+            raise HeasarcError(f"the folder index {url}: {exc}; nothing is stored") from None
+        return page.getvalue().decode(answer.headers.get_content_charset() or "latin-1")
 
 
 class _Links(HTMLParser):
@@ -409,14 +422,14 @@ class _Links(HTMLParser):
             self.hrefs += [v for k, v in attrs if k == "href" and v]
 
 
-def list_folder(url: str, timeout_s: float = 300.0) -> tuple[list[str], list[str]]:
+def list_folder(url: str, timeout_s: float = 300.0, deadline: float | None = None) -> tuple[list[str], list[str]]:
     """``(files, folders)`` directly in the archive folder ``url`` names, read from its HTTPS index in
     Apache's simple-list form (``?F=0``, mod_autoindex: https://httpd.apache.org/docs/2.4/mod/mod_autoindex.html#query;
     HEASARC's ``FTP/`` area answers so, checked 2026-11-29). Only relative links naming an entry count
     (the parent link is absolute, the sort links start with ``?``, a link naming a scheme is no entry);
     a folder's link ends in ``/``."""
     page = _Links()
-    page.feed(_get(url.rstrip("/") + "/?F=0", timeout_s))
+    page.feed(_get(url.rstrip("/") + "/?F=0", timeout_s, deadline))
     names = [urllib.parse.unquote(h) for h in page.hrefs
              if not h.startswith(("/", "?", "#", ".")) and ":" not in h]
     files = sorted({n for n in names if "/" not in n})
@@ -424,15 +437,16 @@ def list_folder(url: str, timeout_s: float = 300.0) -> tuple[list[str], list[str
     return files, folders
 
 
-def select(url: str, patterns, timeout_s: float = 300.0, _below: str = "") -> list[str]:
+def select(url: str, patterns, timeout_s: float = 300.0, deadline: float | None = None, _below: str = "") -> list[str]:
     """The paths below the archive folder ``url`` names that match one of ``patterns``
     (:func:`matches`), relative to it and sorted; only folders a pattern can reach are listed.
-    ``timeout_s`` bounds each read of an index page (a stall)."""
-    files, folders = list_folder(url.rstrip("/") + "/" + _below, timeout_s)
+    ``timeout_s`` bounds each read of an index page (a stall), ``deadline`` (a ``time.monotonic`` value)
+    the whole listing."""
+    files, folders = list_folder(url.rstrip("/") + "/" + _below, timeout_s, deadline)
     out = [_below + f for f in files if any(matches(_below + f, p) for p in patterns)]
     for name in folders:
         if any(_reaches(_below + name, p) for p in patterns):
-            out += select(url, patterns, timeout_s, _below + name + "/")
+            out += select(url, patterns, timeout_s, deadline, _below + name + "/")
     return sorted(out)
 
 
@@ -473,28 +487,53 @@ def _source(url: str, rel: str, host: str | None) -> str:
 
 
 def _open(source: str, stall_s: float):
-    """The binary stream of ``source``: a URL opened with ``stall_s`` as the bound of every socket wait,
-    or a file of the SciServer mount (the test seam for the archive's files)."""
+    """The binary stream of ``source``: a URL opened with ``stall_s`` as the bound of every socket wait
+    (connect, TLS, each read; not the DNS lookup), or a file of the SciServer mount (the test seam for the
+    archive's files and index pages)."""
     if source.startswith("/"):
         return open(source, "rb")
     return urllib.request.urlopen(source, timeout=stall_s)
 
 
-def _stream(source: str, dest: str, *, stall_s: float, deadline: float) -> int:
-    """Copy ``source`` to the file ``dest`` one block at a time (``read1``: whatever one read brings, so a
-    slow answer is checked against the deadline as it arrives) and return the bytes written. Written to
-    ``dest.part`` and renamed once complete; an answer shorter than its ``Content-Length`` is incomplete."""
-    part = dest + ".part"
+def _copy(src, out, *, deadline: float | None, limit: int | None = None) -> int:
+    """Copy the stream ``src`` into ``out`` one block at a time (``read1``: whatever one read brings, so a
+    slow answer is checked against ``deadline`` as it arrives) and return the bytes copied. An HTTP answer
+    must state its length (``Content-Length``) or come chunked (whose framing http.client checks), and an
+    answer shorter than its length is incomplete: both raise, so a cut answer is never taken whole. More
+    than ``limit`` bytes raise too."""
+    headers = getattr(src, "headers", None)
+    expected = None
+    if headers is not None:
+        length = headers.get("Content-Length")
+        chunked = "chunked" in (headers.get("Transfer-Encoding") or "").lower()
+        if length is None and not chunked:
+            raise HeasarcError("the answer states no length, so a cut answer could not be told from a whole one")
+        try:
+            expected = None if chunked else int(length)
+        except ValueError:
+            raise HeasarcError(f"the answer states the length {length!r}") from None
     n = 0
+    while block := src.read1(_BLOCK):
+        out.write(block)
+        n += len(block)
+        if deadline is not None and time.monotonic() > deadline:
+            raise _Overdue
+        if limit is not None and n > limit:
+            raise HeasarcError(f"the answer exceeds {limit} bytes")
+    if expected is not None and n != expected:
+        raise HeasarcError(f"the answer ended after {n} of its {expected} bytes")
+    return n
+
+
+def _stream(source: str, dest: str, *, stall_s: float, deadline: float) -> int:
+    """Copy ``source`` to the file ``dest`` (:func:`_copy`) and return the bytes written. Written to
+    ``dest.part`` and renamed once complete."""
+    part = dest + ".part"
     with _open(source, stall_s) as src, open(part, "wb") as out:
-        expected = (getattr(src, "headers", None) or {}).get("Content-Length")
-        while block := src.read1(_BLOCK):
-            out.write(block)
-            n += len(block)
-            if time.monotonic() > deadline:
-                raise _Overdue
-    if expected is not None and n != int(expected):
-        raise HeasarcError(f"{source} ended after {n} of its {int(expected)} bytes")
+        try:
+            n = _copy(src, out, deadline=deadline)
+        except HeasarcError as exc:
+            raise HeasarcError(f"{source}: {exc}; nothing is stored") from None
     os.replace(part, dest)
     return n
 
@@ -514,7 +553,7 @@ def download_obsid(links, obsid: str, folder: str, *, fetch, need=(), host: str 
     done = 0
     rel = "the folder index"
     try:
-        rels = select(url, fetch, stall_s)
+        rels = select(url, fetch, stall_s, deadline)
         missing = [p for p in need if not any(matches(r, p) for r in rels)]
         if missing:
             raise HeasarcError(f"the archive's ObsID folder {obsid}/ holds no file matching {missing}, which "

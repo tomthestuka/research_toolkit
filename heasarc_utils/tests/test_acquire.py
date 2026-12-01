@@ -1,6 +1,7 @@
 """acquire against a fake archive (the ``_heasarc``, ``_get`` and ``_open`` seams) and a throwaway store
 (root conftest ``store``): what a download stores, when it is answered from the store, and every refusal."""
 
+import contextlib
 import gzip
 import io
 import os
@@ -186,7 +187,7 @@ def _fake(mission, obsid, *, processing_date, found=True, files=None, folder=Non
         def locate_data(cls, tab, catalog_name=None):
             return _links(base)
 
-    def index(url, timeout_s):
+    def index(url, timeout_s, deadline=None):
         if read_timeouts is not None:
             read_timeouts.append(timeout_s)
         if listed is not None:
@@ -630,7 +631,7 @@ def test_memory_does_not_grow_with_the_size_of_a_file(tmp_path, monkeypatch):
     packed = (tmp_path / "z.gz").read_bytes()
     served = ["data/big.evt", "data/big.fits.gz"]
     url = "https://heasarc.gsfc.nasa.gov/FTP/nicer/data/obs/2022_02//0000000001/"
-    monkeypatch.setattr(heasarc, "_get", lambda u, t: _index(url, served, u))
+    monkeypatch.setattr(heasarc, "_get", lambda u, t, d=None: _index(url, served, u))
     monkeypatch.setattr(heasarc, "_open", lambda source, stall_s: _Zeros(size) if source.endswith(".evt")
                         else _Answer(packed))
     out = tmp_path / "out"
@@ -643,6 +644,112 @@ def test_memory_does_not_grow_with_the_size_of_a_file(tmp_path, monkeypatch):
     assert paths == ["data/big.evt", "data/big.fits"]
     assert (out / "data/big.evt").stat().st_size == size and (out / "data/big.fits").stat().st_size == size
     assert peak < 32 * 2**20, f"peak {peak / 2**20:.0f} MB"
+
+
+# ── the real transfer path against a local HTTP server (no fake opener) ──────────────────────
+
+#: What the local server answers, by path below its ObsID folder: (status line and headers, body chunks,
+#: seconds to wait before each chunk). ``index`` lists ``data/``.
+_GOOD = gzip.compress(_fits())
+
+
+def _raw_answers(files):
+    index = _index("", [f"data/{f}" for f in files], "data/?F=0").encode()
+    top = _index("", [f"data/{f}" for f in files], "/?F=0").encode()
+    def ok(body, **headers):
+        head = "HTTP/1.1 200 OK\r\nConnection: close\r\n" + "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+        return head + "\r\n", [body], 0.0
+    return {
+        "?F=0": ok(top, **{"Content-Length": len(top)}),
+        "data/?F=0": ok(index, **{"Content-Length": len(index)}),
+        "data/good.fits.gz": ok(_GOOD, **{"Content-Length": len(_GOOD)}),
+        "data/short.fits.gz": ok(_GOOD[:20], **{"Content-Length": len(_GOOD)}),
+        "data/nolength.fits": ok(b"x" * 10),
+        "data/stall.fits.gz": ("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % len(_GOOD),
+                               [_GOOD[:10], _GOOD[10:]], 5.0),
+        "data/cutchunk.fits.gz": ("HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n",
+                                  [b"%x\r\n" % len(_GOOD) + _GOOD[:10]], 0.0),
+        "data/html.fits.gz": ok(b"<html>moved</html>", **{"Content-Length": 18}),
+    }
+
+
+@pytest.fixture
+def local_archive(monkeypatch):
+    """A local HTTP server standing for HEASARC's: ``serve(files, slow_index=0)`` -> the ObsID folder's
+    link; the engine's real opener (urllib) reads it through the ``heasarc`` host's root."""
+    import socket
+    import threading
+
+    servers = []
+
+    def serve(files, slow_index=0.0):
+        answers = _raw_answers(files)
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(8)
+        port = listener.getsockname()[1]
+        prefix = "/FTP/nicer/data/obs/x/0000000001/"
+
+        def answer(conn):
+            with conn, contextlib.suppress(OSError):  # the client may hang up first (a refused answer)
+                request = conn.recv(65536).decode()
+                path = request.split(" ")[1].replace("//", "/")
+                head, chunks, wait = answers[path[len(prefix):]]
+                conn.sendall(head.encode())
+                for k, chunk in enumerate(chunks):
+                    if slow_index and "?F=0" in path:
+                        for byte in chunk:
+                            time.sleep(slow_index)
+                            conn.sendall(bytes([byte]))
+                        continue
+                    if k:
+                        time.sleep(wait)
+                    conn.sendall(chunk)
+
+        def loop():
+            while True:
+                try:
+                    conn, _ = listener.accept()
+                except OSError:
+                    return
+                threading.Thread(target=answer, args=(conn,), daemon=True).start()
+
+        threading.Thread(target=loop, daemon=True).start()
+        servers.append(listener)
+        monkeypatch.setitem(heasarc._HOSTS, "heasarc", f"http://127.0.0.1:{port}/FTP/")
+        return f"http://127.0.0.1:{port}/FTP/nicer/data/obs/x//0000000001/"
+
+    yield serve
+    for listener in servers:
+        listener.close()
+
+
+@pytest.mark.parametrize("name, error", [
+    ("short.fits.gz", "ended after 20 of its"), ("nolength.fits", "states no length"),
+    ("stall.fits.gz", "stalled: no byte arrived for 1 s"), ("cutchunk.fits.gz", "broke off"),
+    ("html.fits.gz", "html.fits.gz could not be gunzipped")])
+def test_the_real_transfer_refuses_a_cut_stalled_or_wrong_answer(local_archive, tmp_path, name, error):
+    url = local_archive(["good.fits.gz", name])
+    with pytest.raises(heasarc.HeasarcError, match=error):
+        heasarc.download_obsid({"access_url": [url]}, "0000000001", str(tmp_path), fetch=("data/*",), stall_s=1.0)
+
+
+def test_the_real_transfer_stores_a_whole_answer(local_archive, tmp_path):
+    url = local_archive(["good.fits.gz"])
+    assert heasarc.download_obsid({"access_url": [url]}, "0000000001", str(tmp_path), fetch=("data/*",),
+                                  stall_s=5.0) == ["data/good.fits"]
+    assert (tmp_path / "data/good.fits").read_bytes() == _fits()
+
+
+def test_a_slow_folder_index_is_bounded_by_timeout_s(local_archive, tmp_path):
+    """The listing is part of the download's budget: an index page trickling one byte per 20 ms (each
+    read well inside the stall bound) fails once ``timeout_s`` has passed."""
+    url = local_archive(["good.fits.gz"], slow_index=0.02)
+    started = time.monotonic()
+    with pytest.raises(heasarc.HeasarcError, match="did not finish within timeout_s=1 s"):
+        heasarc.download_obsid({"access_url": [url]}, "0000000001", str(tmp_path), fetch=("data/*",),
+                               timeout_s=1.0, stall_s=5.0)
+    assert time.monotonic() - started < 3
 
 
 def test_a_pattern_matches_segment_by_segment():
@@ -681,7 +788,7 @@ def test_the_folder_index_is_read_as_heasarc_serves_it(monkeypatch):
 </body></html>
 """
     asked = []
-    monkeypatch.setattr(heasarc, "_get", lambda url, timeout_s: asked.append(url) or page)
+    monkeypatch.setattr(heasarc, "_get", lambda url, timeout_s, deadline=None: asked.append(url) or page)
     url = "https://heasarc.gsfc.nasa.gov/FTP/ixpe/data/obs/01//01002901/"
     assert heasarc.list_folder(url) == (["README"], ["auxil", "event_l1", "event_l2", "hk"])
     assert asked == [url + "?F=0"]
