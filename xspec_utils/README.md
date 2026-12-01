@@ -437,8 +437,8 @@ Extracts XSPEC plot data for one spectrum and rebins to coarser energy edges usi
 #### `xspec_help.group_pha(pha, member, outfile, e_edges, staged=None)` and `group_pha_file(infile, outfile, e_edges)`
 
 `group_pha` (the tool) groups one file of a stored product: `pha` is the product's record (its key
-ends in `recipe.json`), staged with `storelib.stage_in` below `staged` (default `group_pha_staged/` in
-the working folder, apart from `load_data`'s staged copies, whose NICER and NuSTAR copies it edits), each
+ends in `recipe.json`), staged with `storelib.stage_in` below `staged` (default a new temporary folder,
+`group_pha-staged-*`, kept: the grouped copy names its response there; apart from `load_data`'s staged copies, whose NICER and NuSTAR copies it edits), each
 file checked against its recorded hash; `member` is the file's path inside the product. A record of
 one object, or a member that is no file of the product, raises
 `ValueError`, the latter naming the product's files: a member is one of the files the product's

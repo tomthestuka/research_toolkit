@@ -767,9 +767,10 @@ def group_pha(pha, member, outfile, e_edges, staged=None):
 
     *pha* is a product's record (``{store, bucket, key, version_id}``, its key
     ending in ``recipe.json``) as the data catalog lists it; the product is
-    staged below *staged* (default ``group_pha_staged/`` in the working folder,
-    apart from :func:`load_data`'s staged copies, whose NICER and NuSTAR copies
-    it edits; the store's ``storelib.stage_in``, every file checked against
+    staged below *staged* (default a new temporary folder, ``group_pha-staged-*``,
+    kept: the grouped copy names its response there; apart from
+    :func:`load_data`'s staged copies, whose NICER and NuSTAR copies it edits;
+    the store's ``storelib.stage_in``, every file checked against
     its recorded hash, read-only) and *member*, the file's path inside the product (e.g.
     ``event_l2/<name>_src_pha1q.fits``, one of the files its ``recipe.json``
     lists), is grouped by :func:`group_pha_file`, so a response or background
@@ -784,7 +785,7 @@ def group_pha(pha, member, outfile, e_edges, staged=None):
     import json
     import posixpath
 
-    folder = storelib.stage_in(record, staged or os.path.join(os.getcwd(), 'group_pha_staged'))[0]
+    folder = storelib.stage_in(record, staged or tempfile.mkdtemp(prefix='group_pha-staged-'))[0]
     # The product's own files, as its recipe.json lists them (stage_in checked each against it): a file
     # lying in the staged folder that the product does not list is no member.
     listing = json.loads((folder / 'recipe.json').read_text(encoding='utf-8'))['objects']
