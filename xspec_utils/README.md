@@ -658,9 +658,10 @@ lists it.
 predicted background 0.3905 ct/s (model) vs 0.3902 ct/s (archive file), data 10364 ct/s. With the
 SCORPEON parameters free as the script sets them, `cor_norm` ends at its lower limit (3.327; a priori
 3.914) and `trel_norm` at 0 (a priori 5.954), and XSPEC pegs `Gamma` at its start ("zero alpha-matrix
-diagonal element"): C 12390.9 / 147 at 1–10 keV, 154535.8 / 204 at 0.22–15 keV (open: main's
-investigation points at XSPEC's analytic gradient; the real-data test asks the fit to converge and fails
-until it is ruled). `free_parameters` names a named model's
+diagonal element"): C 12390.9 / 147 at 1–10 keV, 154535.8 / 204 at 0.22–15 keV. Cause (main's
+investigation): XSPEC 13.0's analytic gradient; with `xset DISABLE_ANALYTIC_GRAD yes`, now set by
+`envs/xspec/boot.py` for every analyst session, the free fit converges (`Gamma` 2.883 ± 0.010, C 7285 / 147).
+The real-data test runs the boot file and asks the fit to converge. `free_parameters` names a named model's
 parameters `<model>:<component>.<parameter>` (`nxb:niscorpv23_nxb.cor_norm`), so the fit tools report
 the background parameters fitted with the source.
 

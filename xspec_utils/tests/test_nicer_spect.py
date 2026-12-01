@@ -137,6 +137,18 @@ def test_nicer_spect_refuses_a_product_holding_no_cleaned_events_before_running(
 
 #: NICER 6643010101 (Cyg X-1, 2023-05): its cleaned events and filter file, the data set's files.
 REAL = "6643010101"
+#: The XSPEC session setup an analyst REPL in envs/xspec runs at its start.
+BOOT = Path(__file__).resolve().parents[2] / "envs" / "xspec" / "boot.py"
+
+
+def test_the_xspec_boot_fits_with_finite_difference_gradients():
+    """The REPL's boot file switches XSPEC's analytic gradient off for every fit (DISABLE_ANALYTIC_GRAD)."""
+    import runpy
+
+    from xspec import Xset
+
+    runpy.run_path(str(BOOT))
+    assert dict(Xset.modelStrings).get("DISABLE_ANALYTIC_GRAD") == "yes", Xset.modelStrings
 
 
 @pytest.mark.slow
@@ -147,10 +159,13 @@ def test_nicer_spect_and_load_data_fit_a_real_observation_with_the_scorpeon_mode
     SCORPEON background model (XSPEC sources 98 and 99, the thread's low-energy freezes for 1-10 keV) and
     fitted with the source model: the background models evaluate (their apec plasma among them) and their
     free parameters are reported beside the source's, and the source model converges beside them."""
+    import runpy
+
     from xspec import AllData, AllModels, Fit, Model
 
     from xspec_utils.lib import xspec_help
 
+    runpy.run_path(str(BOOT))   # the session an analyst REPL in envs/xspec starts with
     monkeypatch.chdir(tmp_path)
     raw = seed(data="nicer_6643010101", paths=[f"xti/event_cl/ni{REAL}_0mpu7_cl.evt", f"auxil/ni{REAL}.mkf"],
                bucket="nicer")["record"]

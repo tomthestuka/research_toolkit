@@ -218,7 +218,8 @@ envs/<id>/
   build (its conda package needs python <=3.14.7, cp314, and numpy >=1.25,<3; the human `astropy`
   environment holding it runs these two), so its lock pins them, with the C++/Fortran runtimes at
   least those HEASoft's libraries need; it also holds the store's clients (boto3 with awscrt, s3fs,
-  psycopg) and pytest.
+  psycopg) and pytest. Its `boot.py` sets `xset DISABLE_ANALYTIC_GRAD yes` (finite-difference fit gradients; XSPEC 13.0's analytic gradient
+  left a source parameter at zero gradient beside NICER's SCORPEON background sources, 2026-11-30).
 - `envs/archive/` serves `heasarc_utils` and `catalog_utils` (built: astroquery, astropy, boto3 with
   awscrt, s3fs, psycopg, pytest). The derived default environment cannot gain packages and the human
   `astropy` environment lacks the store's clients, so these packages name a built one, named after
@@ -339,3 +340,5 @@ envs/<id>/
 - 2026-11-30 — §6: kind `spect` (NICER spectral products with the SCORPEON background model, made by
   `xspec_utils.nicer_spect`; user rulings: SCORPEON is NICER's background, products where `nicerl3-spect`
   and the archive put them).
+- 2026-11-30 — §6b: `envs/xspec/boot.py` switches XSPEC's analytic fit gradient off (`DISABLE_ANALYTIC_GRAD`;
+  main's investigation of the SCORPEON fit on NICER 6643010101).
