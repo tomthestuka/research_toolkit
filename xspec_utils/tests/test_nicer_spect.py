@@ -177,7 +177,11 @@ def test_nicer_spect_and_load_data_fit_a_real_observation_with_the_scorpeon_mode
     AllData.clear()
     AllModels.clear()
     capfd.readouterr()
+    from xspec import Xset
+
+    chatter, Xset.chatter = Xset.chatter, 10   # XSPEC names the statistic it applies at chatter 10
     indices = xspec_help.load_data({"NICER": [REAL], "STATE": "test"}, nicer=[made["record"]])
+    Xset.chatter = chatter
     printed = capfd.readouterr()
     assert indices["NICER"] == {REAL: {"mpu7": [1]}}
     assert "The C-Statistic fit statistic will be applied to the specified spectra." in printed.out + printed.err
