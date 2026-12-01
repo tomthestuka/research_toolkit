@@ -648,7 +648,19 @@ range here: PyXspec 6.37.1 refuses the per-spectrum `ignore("bad")` of `nicerl3-
 **XSPEC model data:** the SCORPEON sky model's halo and local hot bubble are apec plasmas; HEASoft 6.37
 ships no model data files (`ftgetmodeldata` help), and without the apec files (`ftgetmodeldata
 modelname=apec modelversion=latest`, 1.3 GB) every evaluation prints "Cannot find any APEC files" and the
-fit stalls (with the user, 2026-11-30). `free_parameters` names a named model's
+fit stalls. Installed 2026-11-30 (user ruling) into `$HEADAS/spectral/modelData`: apec 3.1.3 (coco, line,
+nei_comp, nei_line) and 3.1.0 (eigen, ionbal), 1.31 GB, each SHA-256 as `spectral/manager/modelDataFiles.csv`
+lists it.
+**Validated 2026-11-30** on NICER 6643010101 (Cyg X-1, 4746.5 s; acquire `raw/6643010101/44c8810b`,
+`nicer_spect` `spect/6643010101/6307662d.3`, both through `store produce`): `tbabs*(diskbb+nthcomp)`, `kT_e`
+50 keV frozen, cstat. 1–10 keV, SCORPEON parameters frozen at their a priori values: C 7354.4 / 150,
+`Gamma` 2.815 ± 0.006; the archive's static SCORPEON v22 file: pgstat 7397.8 / 150, `Gamma` 2.812 ± 0.006;
+predicted background 0.3905 ct/s (model) vs 0.3902 ct/s (archive file), data 10364 ct/s. With the
+SCORPEON parameters free as the script sets them, `cor_norm` ends at its lower limit (3.327; a priori
+3.914) and `trel_norm` at 0 (a priori 5.954), and XSPEC pegs `Gamma` at its start ("zero alpha-matrix
+diagonal element"): C 12390.9 / 147 at 1–10 keV, 154535.8 / 204 at 0.22–15 keV (open: main's
+investigation points at XSPEC's analytic gradient; the real-data test asks the fit to converge and fails
+until it is ruled). `free_parameters` names a named model's
 parameters `<model>:<component>.<parameter>` (`nxb:niscorpv23_nxb.cor_norm`), so the fit tools report
 the background parameters fitted with the source.
 
