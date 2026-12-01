@@ -58,14 +58,12 @@ def test_nicer_products_a_folder_cannot_be_read_as_say_where_and_why(tmp_path, l
 
 
 @pytest.mark.parametrize("key, bucket", [
-    ("spect/6643010101/abcd1234/recipe.json", "nicer"), ("raw/6643010101/abcd1234/recipe.json", "ixpe"),
+    ("raw/6643010101/abcd1234/recipe.json", "ixpe"),
     ("raw/6643010101/abcd1234/xti/event_cl/ni6643010101_0mpu7_cl.evt", "nicer")])
-def test_nicer_spect_takes_only_a_nicer_archive_download(key, bucket):
+def test_nicer_spect_takes_only_a_product_of_the_nicer_bucket(key, bucket):
     record = {"store": "db", "bucket": bucket, "key": key, "version_id": "v"}
     with pytest.raises(ValueError, match="pass the record of a NICER archive download"):
         NICER.observation(record)
-    assert NICER.observation({**record, "bucket": "nicer", "key": "raw/6643010101/abcd1234/recipe.json"}) \
-        == "6643010101"
 
 
 def test_nustar_files_are_found_in_the_observation_folder(tmp_path):

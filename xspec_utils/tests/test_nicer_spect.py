@@ -115,8 +115,10 @@ def test_a_failed_nicerl3_spect_names_its_status_and_stores_nothing(seed, store,
     assert [c["argv"][0] for c in nicerl3_spect()] == [obs]
 
 
-def test_nicer_spect_refuses_a_record_of_no_nicer_download_before_running(nicerl3_spect):
-    spect = {"store": "db", "bucket": "nicer", "key": "spect/6643010101/abcd1234/recipe.json", "version_id": "v"}
-    with pytest.raises(ValueError, match="pass the record of a NICER archive download"):
-        NICER.nicer_spect(spect)
-    assert nicerl3_spect() == []
+def test_nicer_spect_refuses_a_product_holding_no_cleaned_events_before_running(seed, store, nicerl3_spect,
+                                                                               tmp_path):
+    obs, raw = _download(seed, store, 3)
+    spect = NICER.nicer_spect(raw, staged=str(tmp_path / "in"))["record"]   # its outputs: no cleaned events
+    with pytest.raises(ValueError, match=f"{spect['key']} holds no cleaned event file"):
+        NICER.nicer_spect(spect, staged=str(tmp_path / "in"))
+    assert len(nicerl3_spect()) == 1

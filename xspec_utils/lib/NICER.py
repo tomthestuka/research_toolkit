@@ -89,13 +89,28 @@ def products(obs: str, obs_dir: str) -> dict:
 
 
 def observation(record) -> str:
-    """The ObsID a stored NICER archive download names (``raw/<obsid>/<short hash>/recipe.json`` in the
-    ``nicer`` bucket, as ``heasarc_utils.acquire`` stores it); raises :class:`ValueError` otherwise."""
-    key = record["key"].split("/")
-    if record["bucket"] != "nicer" or len(key) != 4 or key[0] != "raw" or key[3] != "recipe.json":
-        raise ValueError(f"raw: pass the record of a NICER archive download (bucket nicer, raw/<obsid>/.../"
+    """The ObsID of the NICER observation whose cleaned events the product ``record`` holds: the one
+    ``xti/event_cl/ni<obsid>_0mpu7_cl.evt`` its ``recipe.json`` lists (read by one ranged read of that
+    file), as ``heasarc_utils.acquire`` stores a download. Raises :class:`ValueError` for a record of
+    another bucket than ``nicer``, a record of no product, or a product listing no cleaned events or
+    several."""
+    import json
+    import re
+
+    import storelib
+
+    record = storelib.check_record(record)
+    if record["bucket"] != "nicer" or not storelib.is_product(record):
+        raise ValueError(f"raw: pass the record of a NICER archive download (bucket nicer, its key ending in "
                          f"recipe.json, as acquire returns it), not {record['bucket']}/{record['key']}")
-    return key[1]
+    listing = json.loads(storelib.read_range(record, storelib.resolve(record)["size"]))
+    cleaned = re.compile(re.escape(storelib.product_folder(record) + "/") + r"xti/event_cl/ni(\d+)_0mpu7_cl\.evt")
+    found = sorted({m.group(1) for o in listing["objects"] if (m := cleaned.fullmatch(o["key"]))})
+    if len(found) != 1:
+        raise ValueError(f"raw: the product {record['key']} holds {len(found) or 'no'} cleaned event file"
+                         f"{'s' if found else ''} xti/event_cl/ni<obsid>_0mpu7_cl.evt{': ' + ', '.join(found) if found else ''}; "
+                         "pass the record of one NICER archive download")
+    return found[0]
 
 
 def _versions() -> dict:
@@ -112,7 +127,7 @@ def nicer_spect(raw: dict, staged: str | None = None) -> dict:
     background model, and store them.
 
     ``raw`` is the record of the observation's archive download (``heasarc_utils.acquire``'s
-    ``record``). Its cleaned event file ``xti/event_cl/ni<obsid>_0mpu7_cl.evt`` and filter file
+    ``record``; its ObsID is the one its cleaned events name, :func:`observation`). Its cleaned event file ``xti/event_cl/ni<obsid>_0mpu7_cl.evt`` and filter file
     ``auxil/ni<obsid>.mkf`` are staged (``storelib.stage_in``, each checked against its recorded hash),
     and ``nicerl3-spect <obsid>`` runs as the SCORPEON threads run it, from the folder holding the ObsID
     folder (https://heasarc.gsfc.nasa.gov/docs/nicer/analysis_threads/scorpeon-xspec/), with
