@@ -104,7 +104,11 @@ Facts the live runs pinned down (don't "fix" them back):
 - **The download** streams each selected file from the host asked for, one 1 MiB block in memory at a
   time, to `<path>.part`, renamed once complete: an HTTP answer must state its `Content-Length` and
   meet it, or come chunked (http.client checks the framing); the folder index pages are read the same
-  way (at most 4 MiB each). Hosts: `heasarc` (the default,
+  way (at most 4 MiB each). A file cut off after its answer began (short of its length, a broken
+  connection, a stall) is resumed once from the bytes written, by `Range: bytes=<n>-`, which must answer
+  `206` with a `Content-Range` starting at byte n (RFC 9110 §14.2, §14.4; both hosts answer
+  `Accept-Ranges: bytes`), within the same deadline; a second cut fails the call (main's ruling
+  2026-11-30). Hosts: `heasarc` (the default,
   `https://heasarc.gsfc.nasa.gov/FTP/<path>`), `aws` (the S3 bucket `nasa-heasarc` over HTTPS, "Simply
   replace the beginning of the traditional access URL with the AWS S3 bucket address",
   [HEASARC](https://heasarc.gsfc.nasa.gov/docs/archive/cloud.html)) or `sciserver` (the archive
@@ -122,8 +126,8 @@ Facts the live runs pinned down (don't "fix" them back):
   e.g. 02007899) fail the level-2 matcher (`_IXPE_BASE_EVT`), and `xspec_utils`' `red_ixpe` globs miss
   them too; the listing always reads HEASARC's HTTPS index whatever the download host, so a HEASARC
   outage, or a reprocessing between listing and download, fails the call loudly. Accepted 2026-11-30
-  (stateless review): a transfer is not retried or resumed (a dropped connection fails the call, and the
-  next call downloads every file again; both hosts answer `Accept-Ranges: bytes`); a DNS lookup, a
+  (stateless review): a connection refused before an answer begins is not retried, and a file cut twice
+  fails the call (the next call downloads every file again); a DNS lookup, a
   second address tried after a dead first one (HEASARC has an IPv6 and an IPv4 address, each given the
   stall bound) and a read on a hung SciServer mount are bounded only by the call ceiling; with
   `host="aws"` the list comes from HEASARC and the bytes from S3, whose copy can lag a reprocessing that
@@ -340,3 +344,7 @@ only) check the selection of 01002901, 6643010101 and 30702017002 on the real ar
   oversized index page fail as `HeasarcError` naming the file. Tests: a local HTTP server drives the real
   opener (short, length-less, stalled, cut-chunked, non-gzip answers, a trickling index). Residuals in
   Known issues.
+- 2026-11-30 — Main's ruling: a file cut off mid-transfer is resumed once by a range request from the
+  bytes written (`_open(start=)`, `_resumed`, `_stream`), within the deadline; a second cut or a range
+  the archive does not honour fails. Tests on the local server: a resumed file stored whole, a second cut,
+  a refused range.

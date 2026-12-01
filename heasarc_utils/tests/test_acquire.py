@@ -147,11 +147,15 @@ def _index(base: str, served: list[str], url: str) -> str:
 
 
 class _Answer(io.BytesIO):
-    """An HTTP answer as ``urllib`` gives it: a binary stream with ``read1`` and its headers."""
+    """An HTTP answer as ``urllib`` gives it: a binary stream with ``read1``, its status and headers; past
+    byte ``start`` a range answer (206, ``Content-Range``)."""
 
-    def __init__(self, data: bytes, length: int | None = None):
+    def __init__(self, data: bytes, length: int | None = None, start: int = 0, total: int | None = None):
         super().__init__(data)
+        self.status = 206 if start else 200
         self.headers = {"Content-Length": str(len(data) if length is None else length)}
+        if start:
+            self.headers["Content-Range"] = f"bytes {start}-{total - 1}/{total}"
 
 
 #: Where each host serves the ObsID folder of the fake archive: ``_source``'s roots, written out here.
@@ -194,7 +198,7 @@ def _fake(mission, obsid, *, processing_date, found=True, files=None, folder=Non
             listed.append(url[len(base):])
         return _index(base, served, url)
 
-    def opener(source, stall_s):
+    def opener(source, stall_s, start=0):
         if read_timeouts is not None:
             read_timeouts.append(stall_s)
         root = next(r for r in sorted(set(HOST_ROOT.values()), key=len, reverse=True) if source.startswith(r))
@@ -207,8 +211,10 @@ def _fake(mission, obsid, *, processing_date, found=True, files=None, folder=Non
             downloads.append(rel)
         if rel in lost:
             raise urllib.error.HTTPError(source, 404, "Not Found", {}, None)
-        data = _bytes(rel, softver=softver)
-        answer = _Answer(data[: len(data) // 2] if rel in short else data, length=len(data))
+        whole = _bytes(rel, softver=softver)
+        data = whole[start:]
+        answer = _Answer(data[: len(data) // 2] if rel in short else data, length=len(data), start=start,
+                         total=len(whole))
         if rel in stall:
             answer.read1 = lambda n: (_ for _ in ()).throw(TimeoutError("timed out"))
         elif slow:
@@ -632,7 +638,7 @@ def test_memory_does_not_grow_with_the_size_of_a_file(tmp_path, monkeypatch):
     served = ["data/big.evt", "data/big.fits.gz"]
     url = "https://heasarc.gsfc.nasa.gov/FTP/nicer/data/obs/2022_02//0000000001/"
     monkeypatch.setattr(heasarc, "_get", lambda u, t, d=None: _index(url, served, u))
-    monkeypatch.setattr(heasarc, "_open", lambda source, stall_s: _Zeros(size) if source.endswith(".evt")
+    monkeypatch.setattr(heasarc, "_open", lambda source, stall_s, start=0: _Zeros(size) if source.endswith(".evt")
                         else _Answer(packed))
     out = tmp_path / "out"
     tracemalloc.start()
@@ -659,18 +665,54 @@ def _raw_answers(files):
     def ok(body, **headers):
         head = "HTTP/1.1 200 OK\r\nConnection: close\r\n" + "".join(f"{k}: {v}\r\n" for k, v in headers.items())
         return head + "\r\n", [body], 0.0
-    return {
-        "?F=0": ok(top, **{"Content-Length": len(top)}),
-        "data/?F=0": ok(index, **{"Content-Length": len(index)}),
-        "data/good.fits.gz": ok(_GOOD, **{"Content-Length": len(_GOOD)}),
+    first = {
         "data/short.fits.gz": ok(_GOOD[:20], **{"Content-Length": len(_GOOD)}),
-        "data/nolength.fits": ok(b"x" * 10),
         "data/stall.fits.gz": ("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % len(_GOOD),
                                [_GOOD[:10], _GOOD[10:]], 5.0),
         "data/cutchunk.fits.gz": ("HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n",
                                   [b"%x\r\n" % len(_GOOD) + _GOOD[:10]], 0.0),
-        "data/html.fits.gz": ok(b"<html>moved</html>", **{"Content-Length": 18}),
     }
+
+    def again(request, path):
+        """The first answer to a plain request; a range request gets a 206 answer failing the same way."""
+        asked = [l.split("=", 1)[1] for l in request.split("\r\n") if l.lower().startswith("range:")]
+        if not asked:
+            return first[path]
+        start = int(asked[0].rstrip("-"))
+        rest, total = _GOOD[start:], len(_GOOD)
+        head = f"HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Range: bytes {start}-{total - 1}/{total}\r\n"
+        if path.endswith("short.fits.gz"):
+            return head + f"Content-Length: {len(rest)}\r\n\r\n", [rest[:3]], 0.0
+        if path.endswith("stall.fits.gz"):
+            return head + f"Content-Length: {len(rest)}\r\n\r\n", [rest[:2], rest[2:]], 5.0
+        return head + "Transfer-Encoding: chunked\r\n\r\n", [b"%x\r\n" % len(rest) + rest[:3]], 0.0
+
+    return {
+        **{path: lambda request, path=path: again(request, path) for path in first},
+        "?F=0": ok(top, **{"Content-Length": len(top)}),
+        "data/?F=0": ok(index, **{"Content-Length": len(index)}),
+        "data/good.fits.gz": ok(_GOOD, **{"Content-Length": len(_GOOD)}),
+        "data/nolength.fits": ok(b"x" * 10),
+        "data/html.fits.gz": ok(b"<html>moved</html>", **{"Content-Length": 18}),
+        # cut after 10 bytes; a range request gets the rest (or, for droptwice, is cut again; norange
+        # ignores the range and answers the whole file)
+        **{f"data/{name}.fits.gz": lambda request, name=name: _ranged(request, name) for name in
+           ("drop", "droptwice", "norange")},
+    }
+
+
+def _ranged(request: str, name: str):
+    """The local server's answer for a file cut after 10 bytes of the first answer (see ``_raw_answers``)."""
+    total = len(_GOOD)
+    asked = [l.split("=", 1)[1] for l in request.split("\r\n") if l.lower().startswith("range:")]
+    if not asked or name == "norange":
+        return (f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {total}\r\n\r\n",
+                [_GOOD if asked else _GOOD[:10]], 0.0)
+    start = int(asked[0].rstrip("-"))
+    body = _GOOD[start:]
+    head = (f"HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Length: {len(body)}\r\n"
+            f"Content-Range: bytes {start}-{total - 1}/{total}\r\n\r\n")
+    return head, [body[:5] if name == "droptwice" else body], 0.0
 
 
 @pytest.fixture
@@ -680,7 +722,7 @@ def local_archive(monkeypatch):
     import socket
     import threading
 
-    servers = []
+    servers, requests = [], []
 
     def serve(files, slow_index=0.0):
         answers = _raw_answers(files)
@@ -694,7 +736,9 @@ def local_archive(monkeypatch):
             with conn, contextlib.suppress(OSError):  # the client may hang up first (a refused answer)
                 request = conn.recv(65536).decode()
                 path = request.split(" ")[1].replace("//", "/")
-                head, chunks, wait = answers[path[len(prefix):]]
+                found = answers[path[len(prefix):]]
+                requests.append(request)
+                head, chunks, wait = found(request) if callable(found) else found
                 conn.sendall(head.encode())
                 for k, chunk in enumerate(chunks):
                     if slow_index and "?F=0" in path:
@@ -719,19 +763,38 @@ def local_archive(monkeypatch):
         monkeypatch.setitem(heasarc._HOSTS, "heasarc", f"http://127.0.0.1:{port}/FTP/")
         return f"http://127.0.0.1:{port}/FTP/nicer/data/obs/x//0000000001/"
 
+    serve.requests = requests
     yield serve
     for listener in servers:
         listener.close()
 
 
 @pytest.mark.parametrize("name, error", [
-    ("short.fits.gz", "ended after 20 of its"), ("nolength.fits", "states no length"),
+    ("short.fits.gz", "ended after 3 of its"), ("nolength.fits", "states no length"),
     ("stall.fits.gz", "stalled: no byte arrived for 1 s"), ("cutchunk.fits.gz", "broke off"),
     ("html.fits.gz", "html.fits.gz could not be gunzipped")])
 def test_the_real_transfer_refuses_a_cut_stalled_or_wrong_answer(local_archive, tmp_path, name, error):
     url = local_archive(["good.fits.gz", name])
     with pytest.raises(heasarc.HeasarcError, match=error):
         heasarc.download_obsid({"access_url": [url]}, "0000000001", str(tmp_path), fetch=("data/*",), stall_s=1.0)
+
+
+def test_a_file_cut_mid_transfer_is_resumed_once_from_the_bytes_written(local_archive, tmp_path):
+    url = local_archive(["drop.fits.gz"])
+    assert heasarc.download_obsid({"access_url": [url]}, "0000000001", str(tmp_path), fetch=("data/*",),
+                                  stall_s=5.0) == ["data/drop.fits"]
+    assert (tmp_path / "data/drop.fits").read_bytes() == _fits()
+    asked = [r for r in local_archive.requests if "drop.fits.gz" in r]
+    assert len(asked) == 2 and "Range: bytes=10-" in asked[1] and "Range" not in asked[0]
+
+
+@pytest.mark.parametrize("name, error", [("droptwice", "ended after 5 of its"),
+                                         ("norange", "asked to resume from byte 10, the archive answered 200")])
+def test_a_second_cut_or_a_refused_range_stores_nothing(local_archive, tmp_path, name, error):
+    url = local_archive([f"{name}.fits.gz"])
+    with pytest.raises(heasarc.HeasarcError, match=error):
+        heasarc.download_obsid({"access_url": [url]}, "0000000001", str(tmp_path), fetch=("data/*",), stall_s=5.0)
+    assert len([r for r in local_archive.requests if name in r]) == 2
 
 
 def test_the_real_transfer_stores_a_whole_answer(local_archive, tmp_path):

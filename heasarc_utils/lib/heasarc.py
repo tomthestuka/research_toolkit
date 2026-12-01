@@ -486,13 +486,23 @@ def _source(url: str, rel: str, host: str | None) -> str:
     return root + (below if root.startswith("/") else urllib.parse.quote(below))
 
 
-def _open(source: str, stall_s: float):
-    """The binary stream of ``source``: a URL opened with ``stall_s`` as the bound of every socket wait
-    (connect, TLS, each read; not the DNS lookup), or a file of the SciServer mount (the test seam for the
-    archive's files and index pages)."""
+def _open(source: str, stall_s: float, start: int = 0):
+    """The binary stream of ``source`` from byte ``start``: a URL opened with ``stall_s`` as the bound of
+    every socket wait (connect, TLS, each read; not the DNS lookup), asking ``Range: bytes=<start>-``
+    past byte 0 (RFC 9110 §14.2), or a file of the SciServer mount (the test seam for the archive's files
+    and index pages)."""
     if source.startswith("/"):
-        return open(source, "rb")
+        fh = open(source, "rb")
+        fh.seek(start)
+        return fh
+    if start:
+        return urllib.request.urlopen(urllib.request.Request(source, headers={"Range": f"bytes={start}-"}),
+                                      timeout=stall_s)
     return urllib.request.urlopen(source, timeout=stall_s)
+
+
+class _Short(HeasarcError):
+    """An answer ended before the length it stated."""
 
 
 def _copy(src, out, *, deadline: float | None, limit: int | None = None) -> int:
@@ -521,19 +531,43 @@ def _copy(src, out, *, deadline: float | None, limit: int | None = None) -> int:
         if limit is not None and n > limit:
             raise HeasarcError(f"the answer exceeds {limit} bytes")
     if expected is not None and n != expected:
-        raise HeasarcError(f"the answer ended after {n} of its {expected} bytes")
+        raise _Short(f"the answer ended after {n} of its {expected} bytes")
     return n
+
+
+def _resumed(src, start: int) -> None:
+    """Check that the answer to ``Range: bytes=<start>-`` is that range: ``206 Partial Content`` whose
+    ``Content-Range`` starts at ``start`` (RFC 9110 §14.4, §15.3.7); else raise."""
+    found = (getattr(src, "headers", None) or {}).get("Content-Range") or ""
+    if getattr(src, "status", None) != 206 or not found.startswith(f"bytes {start}-"):
+        raise HeasarcError(f"asked to resume from byte {start}, the archive answered {getattr(src, 'status', None)} "
+                           f"{found!r}")
 
 
 def _stream(source: str, dest: str, *, stall_s: float, deadline: float) -> int:
     """Copy ``source`` to the file ``dest`` (:func:`_copy`) and return the bytes written. Written to
-    ``dest.part`` and renamed once complete."""
+    ``dest.part`` and renamed once complete. An HTTP answer cut off after it began (it ended short of its
+    length, the connection broke, or no byte came for ``stall_s``) is resumed once from the bytes already
+    written, by a range request (a plain one when no byte came), within the same deadline; a second cut
+    fails."""
     part = dest + ".part"
-    with _open(source, stall_s) as src, open(part, "wb") as out:
-        try:
-            n = _copy(src, out, deadline=deadline)
-        except HeasarcError as exc:
-            raise HeasarcError(f"{source}: {exc}; nothing is stored") from None
+    with open(part, "wb") as out:
+        for resume in (False, True):
+            start = out.tell()
+            with _open(source, stall_s, start) as src:
+                try:
+                    if start:  # a cut before any byte is asked again whole
+                        _resumed(src, start)
+                    _copy(src, out, deadline=deadline)
+                    break
+                except (_Short, TimeoutError, http.client.HTTPException, ConnectionError) as exc:
+                    if resume or source.startswith("/"):
+                        if isinstance(exc, HeasarcError):
+                            raise HeasarcError(f"{source}: {exc}; nothing is stored") from None
+                        raise
+                except HeasarcError as exc:
+                    raise HeasarcError(f"{source}: {exc}; nothing is stored") from None
+        n = out.tell()
     os.replace(part, dest)
     return n
 
