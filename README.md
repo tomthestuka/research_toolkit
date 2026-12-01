@@ -8,10 +8,10 @@ Orientation and conventions for coding agents: see [CLAUDE.md](CLAUDE.md). Each 
 - [`xspec_utils/`](xspec_utils/README.md) — joint spectro-polarimetric analysis tools
   (IXPE/NICER/NuSTAR) on HEASoft/XSPEC. *(LLM toolkit)*
 - [`heasarc_utils/`](heasarc_utils/README.md) — acquire: download archive data for an ObsID
-  and store it as a product in the data store. It reaches the HEASARC archive
-  (`astroquery.heasarc`) for the missions its profile registry holds: IXPE (only what a level-2
-  analysis reads: `event_l2/`, `auxil/`, a README, the `hk/` attitude and orbit files), NICER and NuSTAR (the
-  whole ObsID folder). *(LLM toolkit)*
+  and store it as a product in the data store. It resolves the ObsID through `astroquery.heasarc`
+  and streams, file by file, only what each mission's analysis reads: IXPE `event_l2/`, `auxil/`, a
+  README, the `hk/` attitude and orbit files; NICER `xti/event_cl/`, `auxil/`, `xti/products/`; NuSTAR
+  `event_cl/`, `auxil/`, the `hk/` FPM and OBEB housekeeping. *(LLM toolkit)*
 - [`catalog_utils/`](catalog_utils/README.md) — `data_catalog`: the products the data store holds,
   each with its record, read-only. *(LLM toolkit)*
 - [`storelib/`](storelib/README.md) — the tools' one door to the data store: read a record's version,
@@ -149,3 +149,7 @@ reading the store without a `record` argument declares `reads: ["db"]` (`data_ca
 - 2026-11-29 — `heasarc_utils.acquire` stores of an IXPE observation only what a level-2 analysis reads
   (`event_l2/`, `auxil/`, a README, the `hk/` attitude and orbit files; 01002901: 2.85 GiB of 34.0);
   `algorithm_version` 2.
+- 2026-11-30 — `heasarc_utils.acquire` stores of every mission only what its analysis reads (NICER: what
+  `nicerl3` and `nicerarf` read; NuSTAR: what `nuproducts` reads) and streams each file to disk
+  (astroquery's tar download held a whole NICER folder in memory); a transfer stalled for 5 min fails,
+  the whole download has 4 h, the call 5 h; `algorithm_version` 3.

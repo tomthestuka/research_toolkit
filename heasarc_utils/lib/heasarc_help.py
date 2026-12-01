@@ -26,28 +26,30 @@ __all__ = ["acquire", "TOOL", "ALGORITHM_VERSION", "KIND"]
 
 #: The manifest key of the tool this function backs: the recipe names it.
 TOOL = "research_toolkit.heasarc_utils.acquire"
-#: Bumped whenever what a download stores changes (the manifest's ``algorithm_version``): "2" stores of an
-#: IXPE observation only what a level-2 analysis reads (``heasarc.IXPE_FETCH``).
-ALGORITHM_VERSION = "2"
+#: Bumped whenever what a download stores changes (the manifest's ``algorithm_version``): "2" stored of an
+#: IXPE observation only what a level-2 analysis reads (``heasarc.IXPE_FETCH``); "3" stores of every mission
+#: only what its analysis reads (``heasarc.NICER_FETCH``, ``heasarc.NUSTAR_FETCH``).
+ALGORITHM_VERSION = "3"
 #: The product kind of an archive download.
 KIND = "raw"
-#: How long a download may hold its claim (seconds): above the tool's call timeout ceiling (6 h).
-LEASE_S = 7 * 3600
+#: How long a download may hold its claim (seconds): above the tool's call timeout ceiling (5 h,
+#: ``tool_config.yaml``), so a claim never lapses while its call can still be running.
+LEASE_S = 6 * 3600
 
 
 def acquire(obsid: str, mission: str, *, host: str | None = None, chatter: bool = False,
-            timeout_s: float = 1800.0) -> dict:
+            timeout_s: float = heasarc.TIMEOUT_S) -> dict:
     """Acquire archive data for ``obsid`` of ``mission`` into the store and return its record.
 
     Resolves the ObsID authoritatively via the mission's HEASARC master table (one row, which also
     states the archive's processing and public date), then stores the observation as the product
     ``raw/<obsid>/<short hash>/`` in the mission's bucket of the store the process's keys reach (``storelib.store_name``):
-    downloaded (astroquery only — no fallback) into a temporary folder in the working folder,
-    gunzipped, checked to hold the representative level-2 event, and uploaded file by file with the
-    ObsID folder's own layout (``event_l2/...``). A mission whose profile names ``fetch`` patterns gets
-    only the files matching them (IXPE: ``event_l2/``, ``auxil/``, a README, the ``hk/`` attitude files;
-    ``heasarc.IXPE_FETCH``); the others get the whole ObsID folder. When the store already holds this
-    recipe, nothing is downloaded.
+    the files the mission's analysis reads (its profile's ``fetch`` patterns: IXPE ``event_l2/``,
+    ``auxil/``, a README, the ``hk/`` attitude and orbit files; NICER ``xti/event_cl/``, ``auxil/``,
+    ``xti/products/``; NuSTAR ``event_cl/``, ``auxil/``, the ``hk/`` FPM and OBEB housekeeping) streamed file
+    by file into a temporary folder in the working folder, gunzipped, checked to hold the
+    representative level-2 event, and uploaded file by file with the ObsID folder's own layout
+    (``event_l2/...``). When the store already holds this recipe, nothing is downloaded.
 
     Parameters
     ----------
@@ -56,11 +58,12 @@ def acquire(obsid: str, mission: str, *, host: str | None = None, chatter: bool 
     mission : str
         ``"ixpe"`` | ``"nicer"`` | ``"nustar"`` (or any registered mission).
     host : str, optional
-        astroquery download host (``"heasarc"`` | ``"sciserver"`` | ``"aws"``). Default lets
-        astroquery choose based on the environment.
+        Where the files come from: ``"heasarc"`` (HEASARC's HTTPS archive, the default), ``"aws"`` (its
+        copy in the S3 bucket ``nasa-heasarc``, over HTTPS) or ``"sciserver"`` (the archive mounted at
+        ``/FTP/`` on SciServer).
     timeout_s : float, optional
-        HTTP transfer timeout in seconds for the archive download. Default 1800 s (30 min). The
-        astroquery factory default (30 s) is too short for large IXPE observations (> 1 GB).
+        The budget of the whole download in seconds (``heasarc.TIMEOUT_S``, 4 h, by default); a transfer
+        with no byte for ``heasarc.STALL_S`` (5 min) fails at once.
 
     Returns
     -------
@@ -76,8 +79,9 @@ def acquire(obsid: str, mission: str, *, host: str | None = None, chatter: bool 
     ------
     heasarc.HeasarcError
         Unknown mission, ObsID not found, an archive folder other than the mission's, an archive
-        folder lacking a file the mission's profile needs (IXPE: each detector's attitude file), or a
-        download that does not yield the expected level-2 file. Nothing is stored on failure (the claim is
+        folder lacking a file the mission's profile needs (``heasarc.IXPE_NEED``, ``NICER_NEED``,
+        ``NUSTAR_NEED``), a transfer that fails, is cut short, stalls or outlasts ``timeout_s``, a file
+        that does not gunzip, or a download that does not yield the expected level-2 file. Nothing is stored on failure (the claim is
         given up with the reason).
     storelib.StoreError
         The store refused, or this process holds no store keys; ``storelib.ProductBusy`` while another

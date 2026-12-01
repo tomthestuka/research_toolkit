@@ -9,10 +9,11 @@ human-half in `lib/`.
 Given `(obsid, mission)`, download the observation from the HEASARC archive and store it, through
 [`storelib`](../storelib/README.md), as the product `raw/<obsid>/<short hash>/` in the mission's bucket
 of the store the process's keys reach (`storelib.store_name()`, `TOOLKIT_STORE`): the ObsID folder's files at their paths in that folder (`event_l2/...`,
-`xti/event_cl/...`), beside the product's `recipe.json`. For IXPE only what a level-2 analysis reads is
-fetched and stored (`event_l2/`, `auxil/`, a README, the `hk/` attitude and orbit files; below); for NICER and
-NuSTAR the whole ObsID folder. The result names the product's record, which
-the analysis tools take, and the record of its level-2 event.
+`xti/event_cl/...`), beside the product's `recipe.json`. For every mission only what its analysis reads
+is fetched and stored (below): IXPE `event_l2/`, `auxil/`, a README, the `hk/` attitude and orbit files;
+NICER `xti/event_cl/`, `auxil/`, `xti/products/`; NuSTAR `event_cl/`, `auxil/`, the `hk/` FPM and OBEB
+housekeeping. Each file is streamed to disk, one block in memory at a time. The result names the
+product's record, which the analysis tools take, and the record of its level-2 event.
 
 ## Architecture
 
@@ -22,8 +23,8 @@ paths. This matters because, e.g., the NICER archive path component is the *obse
 every line — no guessing").
 
 - **`lib/heasarc.py`** — the **mission-agnostic engine** (`resolve` → `archive_path` → `archive_state`
-  → `download_obsid` = `download` + `gunzip_tree`, or, for a profile naming `fetch` patterns, `select`
-  (the archive's folder index) + one `download` per archive folder of file links) plus the
+  → `download_obsid` = `select` (the archive's folder index, the profile's `fetch` patterns) + one
+  streamed transfer per file (`_source`, `_open`, `_stream`) + `gunzip_tree`) plus the
   **`MissionProfile` registry** (`MISSIONS`).
   astroquery is imported lazily (`_heasarc()`) so the module loads without it and tests inject a fake.
 - **`lib/heasarc_help.py`** — `acquire(...)`, the abstracted human/LLM entry; wires the engine to
@@ -34,28 +35,29 @@ every line — no guessing").
   `/record`, `/level2_evt`, `/downloaded`, `/locked`, `/archive`, `/files`, `/days_until_public` and
   `/note` are measured, and `$stdout` is a log (it prints only with `chatter`, which the tool never
   passes). `timeout_s` shapes no result, so it declares no default.
-- **`tool_config.yaml`** — the call timeout ceiling and `env: archive` (`envs/archive/`: astroquery,
-  astropy, boto3 + awscrt, s3fs, psycopg).
+- **`tool_config.yaml`** — the call timeout ceiling (`acquire`: 18000 s, the download's 4 h plus an hour
+  to gunzip and store) and `env: archive` (`envs/archive/`: astroquery, astropy, boto3 + awscrt, s3fs,
+  psycopg).
 
-Grounded in — and **live-verified against** — the installed `astroquery.heasarc` (v0.4.x):
-`query_tap("SELECT * FROM <master> WHERE obsid='…'") → locate_data(tab, catalog_name=…) →
-download_data(location=…)` ([docs](https://astroquery.readthedocs.io/en/stable/heasarc/heasarc.html)).
-**astroquery only — no wget fallback; failures raise and store nothing.**
+Resolution is grounded in — and **live-verified against** — the installed `astroquery.heasarc`
+(v0.4.11): `query_tap("SELECT * FROM <master> WHERE obsid='…'") → locate_data(tab, catalog_name=…)`
+([docs](https://astroquery.readthedocs.io/en/stable/heasarc/heasarc.html)). The download is the engine's
+own (below); **failures raise and store nothing.**
 
 Facts the live runs pinned down (don't "fix" them back):
 - **Resolve uses `query_tap`, not `query_region(column_filters=…)`** — the latter silently drops the
   obsid filter for a position-less query and returns the whole catalog. `SELECT *` carries the `__row`
   column `locate_data` needs, and the row's archive state (below).
-- **Fresh archive event files are gzipped** (`*.evt.gz` / `*.fits.gz`); **acquire gunzips the whole
-  ObsID tree after download** (`heasarc.gunzip_tree`), so downstream reduction operates on plain files
-  and the stored level-2 event is the decompressed file. The level-2 matchers stay gz-tolerant.
+- **Fresh archive event files are gzipped** (`*.evt.gz` / `*.fits.gz`); **acquire gunzips the
+  downloaded files** (`heasarc.gunzip_tree`, one block at a time), so downstream reduction operates on
+  plain files and the stored level-2 event is the decompressed file. The level-2 matchers stay
+  gz-tolerant.
 - **The archive's link names the mission.** `archive_path` reads the mission folder and tree from the
   first `access_url` `locate_data` returns (`.../FTP/<mission>/<tree>/<obsid>/`; checked 2026-11-04:
   `ixpe/data/obs/01/01002901/`, `nicer/data/obs/2022_02/4690010101/`,
   `nustar/data/obs/07/3/30702017002/`); a link naming an archive folder other than the mission is
-  refused. Every astroquery host unpacks an observation as `<location>/<obsid>/`; `download_obsid`
-  moves that folder's contents up into the production's temporary folder, so the stored paths are the
-  ObsID folder's own.
+  refused. Each file lands at its path below the ObsID folder in the production's temporary folder, so
+  the stored paths are the ObsID folder's own.
 - **IXPE fetches only what a level-2 analysis reads** (user ruling 2026-11-29, "L2 only";
   `heasarc.IXPE_FETCH`): `event_l2/*` (all three detector units), `auxil/*`, `README*`/`readme*` at the
   ObsID folder's top, and `hk/*_det[123]_att_*.fits*`, the Level-1 attitude files `ixpecalcarf` takes as
@@ -72,18 +74,65 @@ Facts the live runs pinned down (don't "fix" them back):
     2026-11-29), read with the standard library (`heasarc.list_folder`, `heasarc._get` the test seam)
     whatever the download host; only folders a pattern can reach are listed (`select`). A pattern
     matches segment by segment (`heasarc.matches`: `event_l2/*` never matches `event_l2/sub/x`).
-  - **The download** is astroquery's `download_data` over a links table naming each file in every host
-    column the ObsID's link has (`access_url`, `sciserver`, `aws`, each the ObsID folder's value plus
-    the file's path), one call per archive folder into a folder of its own. Hosts land a file link
-    differently: the HEASARC tar under `<obsid>/<path>` (checked 2026-11-29), S3 and SciServer at the
-    file's name (astroquery 0.4.11 `_download_s3`, `_copy_sciserver`); each file is found by its name in
-    its folder's download and must arrive exactly once. Both the `heasarc` and `aws` hosts were run on
-    01002901's small files on 2026-11-29.
-
+- **NICER fetches what a reduction from the cleaned events reads** (user ruling 2026-11-30;
+  `heasarc.NICER_FETCH`): `xti/event_cl/*`, `auxil/*` and the archive's own `nicerl3` products
+  `xti/products/*` when present. `nicerl3-spect` reads `clfile` (`$CLDIR/ni$OBSID_0mpu7_cl.evt`),
+  `mkfile` (`$INDIR/auxil/ni$OBSID.mkf`) and, for the 3C50 background model only, `ufafile`
+  (`$CLDIR/ni$OBSID_0mpu7_ufa.evt`) ([help](https://heasarc.gsfc.nasa.gov/docs/software/lheasoft/help/nicerl3-spect.html));
+  `nicerarf` takes the attitude as `attfile`, "the filter file or a NICER niNNNNNNNNNN.att file"
+  ([help](https://heasarc.gsfc.nasa.gov/docs/software/lheasoft/help/nicerarf.html)); `barycorr` takes
+  `auxil/ni<obsid>.orb`. `xti/event_uf/` and `xti/hk/` (read only by `nicerl2` to re-screen; the toolkit
+  reduces no NICER data) and `log/` stay in the archive. Needed (`NICER_NEED`): the cleaned event, the
+  filter and the attitude file. The ufa file is fetched but not needed; it is the bulk of a bright
+  observation (2.15 of 3.56 GB for 6643010101).
+- **NuSTAR fetches what `nuproducts` reads** (user ruling 2026-11-30; `heasarc.NUSTAR_FETCH`):
+  `event_cl/*`, `auxil/*`, `hk/*_fpm.hk*`, `hk/*_obeb.hk*`. By default `nuproducts` reads from its input
+  directory the cleaned event `<stem><A|B>01_cl.evt`, `hkfile` `<stem><A|B>_fpm.hk`, `optaxisfile`
+  `<stem><A|B>_oa.fits`, `det1reffile` `<stem><A|B>_det1.fits`, `mastaspectfile` `<stem>_mast.fits`,
+  `attfile` `<stem>_att.fits`, `obebhkfile` `<stem>_obeb.hk` (`arfmlicorr=yes`) and `orbitfile`
+  `<stem>_orb.fits` (`barycorr=yes`; its example passes `<stem>A.attorb`)
+  ([help](https://heasarc.gsfc.nasa.gov/docs/software/lheasoft/help/nuproducts.html); stems from HEASoft
+  6.37.1's `nuproducts` `%InFilesExt` and `libnustarperl.pl`). The archive keeps the event-derived files in
+  `event_cl/`, attitude and orbit in `auxil/`, housekeeping in `hk/`. `event_uf/` (what `nupipeline`
+  re-screens), the other `hk/` files, `pipe.log` and the top-level catalogue stay in the archive. Needed
+  (`NUSTAR_NEED`): both modules' 01 cleaned events, FPM housekeeping, optical-axis and DET1 files, the
+  mast aspect and the attitude file (present in 10002008001, 30702017002, 80902318002).
+- **Selected vs whole folder** (compressed, as the archive serves it; listings of 2026-11-30): IXPE
+  01002901 1.58 of 9.15 GB; NICER 4690010101 0.11 of 0.41, 6643010101 3.56 of 5.19, 2587020105 (the
+  longest NICER exposure) 8.04 of 11.22; NuSTAR 30702017002 2.03 of 4.31, 80902318002 1.92 of 4.09,
+  10002008001 0.41 of 1.06.
+- **The download** streams each selected file from the host asked for, one 1 MiB block in memory at a
+  time, to `<path>.part`, renamed once complete: an HTTP answer must state its `Content-Length` and
+  meet it, or come chunked (http.client checks the framing); the folder index pages are read the same
+  way (at most 4 MiB each). A file cut off after its answer began (short of its length, a broken
+  connection, a stall) is resumed once from the bytes written, by `Range: bytes=<n>-`, which must answer
+  `206` with a `Content-Range` starting at byte n (RFC 9110 §14.2, §14.4; both hosts answer
+  `Accept-Ranges: bytes`), within the same deadline; a second cut fails the call (main's ruling
+  2026-11-30). Hosts: `heasarc` (the default,
+  `https://heasarc.gsfc.nasa.gov/FTP/<path>`), `aws` (the S3 bucket `nasa-heasarc` over HTTPS, "Simply
+  replace the beginning of the traditional access URL with the AWS S3 bucket address",
+  [HEASARC](https://heasarc.gsfc.nasa.gov/docs/archive/cloud.html)) or `sciserver` (the archive
+  mounted at `/FTP/`). astroquery's `download_data` is not used: on the HEASARC host it asks one tar of
+  every link and reads the whole answer into memory before writing it (astroquery 0.4.11
+  `_download_heasarc` → `_download_file(..., verbose=False)` → `f.write(response.content)`), which
+  held a whole NICER folder in memory (20 GB RSS, 2026-11-30).
+- **Time limits:** a read that waits `heasarc.STALL_S` (300 s) for a byte fails the call naming the
+  file ("stalled"); the whole download has `timeout_s` (`heasarc.TIMEOUT_S`, 14400 s: the largest
+  selection seen, 8.0 GB, at 1 MB/s takes ~8,000 s, and 10 GiB ~10,700 s; this host fetched at 1.06 MB/s
+  from HEASARC and 1.8 MB/s from S3 on 2026-11-30), listing included, checked as each block arrives; the
+  call ceiling
+  (18000 s) adds an hour to gunzip and store; the claim's lease (6 h) outlives the call.
 - **Known issues** (accepted 2026-11-29): IXPE component event files (`event_l2/..._evt2_vNN_cNN.fits`,
   e.g. 02007899) fail the level-2 matcher (`_IXPE_BASE_EVT`), and `xspec_utils`' `red_ixpe` globs miss
-  them too; the IXPE listing always reads HEASARC's HTTPS index whatever the download host, so a HEASARC
-  outage, or a reprocessing between listing and download, fails the call loudly.
+  them too; the listing always reads HEASARC's HTTPS index whatever the download host, so a HEASARC
+  outage, or a reprocessing between listing and download, fails the call loudly. Accepted 2026-11-30
+  (stateless review): a connection refused before an answer begins is not retried, and a file cut twice
+  fails the call (the next call downloads every file again); a DNS lookup, a
+  second address tried after a dead first one (HEASARC has an IPv6 and an IPv4 address, each given the
+  stall bound) and a read on a hung SciServer mount are bounded only by the call ceiling; with
+  `host="aws"` the list comes from HEASARC and the bytes from S3, whose copy can lag a reprocessing that
+  keeps file names (only the level-2 header's processing is checked); a non-gzip file answered with
+  another body (an HTML page) is stored as served (a gzip one fails its gunzip).
 
 ## Interfaces / Usage
 
@@ -96,14 +145,14 @@ acquire("01002901", "ixpe")
 #     "level2_evt": {... "key": "raw/01002901/<short hash>/event_l2/ixpe01002901_det1_evt2_v01.fits"},
 #     "downloaded": True, "locked": False, "archive": {...}, "files": <n>}
 
-acquire("03005801", "ixpe", timeout_s=3600)   # large/slow IXPE transfers
+acquire("2587020105", "nicer", host="aws")   # the S3 copy, over HTTPS
 ```
 
-Signature: `acquire(obsid, mission, *, host=None, chatter=False, timeout_s=1800.0)`. The process holds
-the unit's store keys (the runtime sets them); `TOOL`, `ALGORITHM_VERSION` (`"2"`: an IXPE download
-stores the level-2 selection), `KIND` (`"raw"`) are the recipe's names. The version is the tool's, so
-the bump makes a new recipe for every mission: a NICER or NuSTAR observation stored under `"1"` is
-downloaded once more (the same files).
+Signature: `acquire(obsid, mission, *, host=None, chatter=False, timeout_s=heasarc.TIMEOUT_S)`. The
+process holds the unit's store keys (the runtime sets them); `TOOL`, `ALGORITHM_VERSION` (`"3"`: every
+mission stores its analysis selection; `"2"` was IXPE's alone), `KIND` (`"raw"`) are the recipe's names.
+The version is the tool's, so the bump makes a new recipe for every mission: an observation stored under
+an earlier version is downloaded once more (an IXPE one: the same files).
 
 - **One download per archive state.** The recipe's settings are the mission and the master-table row's
   `processing_date`, `software_version`, `caldb_version` (the archive replaces files in place when it
@@ -119,7 +168,9 @@ downloaded once more (the same files).
   is public the recipe changes and the readable copy is downloaded.
 - **Fails loudly** — unknown mission, ObsID not in the master table, a row stating no
   `processing_date` (the archive state identifies a download), an archive folder other than the
-  mission's, a download that does not yield the expected level-2 file, a download whose level-2
+  mission's, an archive folder lacking a file the mission's analysis needs (before any transfer), a
+  transfer that fails, stops short of its length, stalls or outlasts `timeout_s`, a download that does
+  not yield the expected level-2 file, a download whose level-2
   header states another processing than the row (its `SOFTVER` differs from `software_version`, or its
   `CALDBVER` from a named `caldb_version`: the archive lags its catalog, seen for IXPE 01250101, row 1.11
   and files 1.5; `heasarc.state_mismatch`), or a public observation the
@@ -127,20 +178,18 @@ downloaded once more (the same files).
   with the locked copy) all raise
   `heasarc.HeasarcError`; the claim is given up with the reason (`catalog.fail`) and nothing is
   committed. `storelib.ProductBusy` while another unit downloads the same recipe.
-- `host` (`heasarc`/`sciserver`/`aws`) is optional; omit to let astroquery choose.
-- `timeout_s` — HTTP transfer timeout in seconds. Defaults to 1800 s (30 min). The astroquery factory
-  default is **30 s**, far too short for large IXPE observations (> 1 GB); this tool always overrides
-  it: `acquire(timeout_s)` → `download_obsid(timeout_s)` → `download(timeout_s)` → `h.timeout =
-  timeout_s` on the astroquery singleton before `download_data`. The claim's lease (7 h) outlives the
-  tool's call timeout ceiling (6 h).
+- `host` (`heasarc`, the default; `aws`; `sciserver`) is where the files come from.
+- `timeout_s` — the whole download's budget in seconds (default `heasarc.TIMEOUT_S`, 14400); a transfer
+  with no byte for `heasarc.STALL_S` (300 s) fails sooner. The call ceiling is 18000 s, so a value above
+  ~16000 is cut short by it.
 
 Shipped missions and the level-2 representative each checks (a path below the ObsID folder):
 
 | mission (HEASARC's folder = bucket) | master table | level-2 file | fetched |
 |---|---|---|---|
 | ixpe | `ixmaster` | `event_l2/ixpe<obsid>_det1_evt2_v0N.fits` | `IXPE_FETCH` (needs `IXPE_NEED`) |
-| nicer | `nicermastr` | `xti/event_cl/*mpu7_cl.evt` | the whole ObsID folder |
-| nustar | `numaster` | `event_cl/nu<obsid>A01_cl.evt` | the whole ObsID folder |
+| nicer | `nicermastr` | `xti/event_cl/*mpu7_cl.evt` | `NICER_FETCH` (needs `NICER_NEED`) |
+| nustar | `numaster` | `event_cl/nu<obsid>A01_cl.evt` | `NUSTAR_FETCH` (needs `NUSTAR_NEED`) |
 
 ## Adding a mission
 
@@ -154,8 +203,8 @@ The engine is mission-agnostic: the mission folder comes from HEASARC's own link
    `FTP/<name>/` folder, and the store bucket): the master `catalog` name and a
    `level2(paths, obsid) -> path` deriver that picks the representative cleaned-event file among the
    ObsID folder's relative paths (grounded in that mission's archive layout docs) and **raises if
-   absent**. Optionally `fetch`, the patterns of the paths to fetch (empty: the whole folder), and
-   `need`, the patterns each of which must match a fetched file.
+   absent**; `fetch`, the patterns of the paths its analysis reads (each grounded in the reduction
+   tools' docs); and `need`, the patterns each of which must match a fetched file.
 3. The mission in the manifest (`heasarc_utils/skills/__init__.py`: the `mission` enum and the
    description's mission list), a bucket of that name in the store, and readers for its data where a
    toolkit analyses it.
@@ -168,7 +217,8 @@ MAXI is on HEASARC (`maximaster`), but `locate_data` returns no link for its row
 
 ## Dependencies
 
-- `astroquery` (≥ 0.4.x; pulls `pyvo`) + `astropy` — imported lazily, only when downloading.
+- `astroquery` (≥ 0.4.x; pulls `pyvo`) + `astropy` — imported lazily, only to resolve an ObsID and
+  read a level-2 header; the transfers use the standard library (`urllib`).
 - `storelib` (same repo) — the store; `envs/archive/` holds its clients.
 - Used by `catalog_utils` (the mission profiles find a raw product's level-2 event).
 - Does **not** import `auto_research`.
@@ -178,18 +228,18 @@ MAXI is on HEASARC (`maximaster`), but `locate_data` returns no link for its row
 ```bash
 python3 -m pytest heasarc_utils/tests/
 ```
-Offline: a fake `Heasarc` (injected via the `_heasarc` seam) answers the master-table row and
-creates the expected gzipped files (a link to the ObsID folder lands them all, a file link its file, in
-the HEASARC tar's layout or flat as S3 and SciServer land it), and a fake folder index (the `_get` seam)
-lists them as HEASARC's index does, so the resolve/gunzip/store/reuse/reprocessing/encryption paths run
-without network or astroquery, against a throwaway store (the root conftest's `store` fixture; skipped
-with its reason without one). The IXPE selection is tested on 01002901's own file names: what is
-requested and stored on each host (the links read in the host's own column, also without a store
-through `download_obsid`), a missing attitude file or detector event, a listed file that never arrives
-or lands twice; NICER and NuSTAR still
-take the whole folder. One `live` test lists 01002901's selection from the real archive (no download). The download layout, the `query_tap` resolve path, and
-gzip handling were pinned by a live NICER `acquire` run on 2026-06-17 (see
-`logs/dev/live_acquire_nicer.md`).
+Offline: a fake `Heasarc` (injected via the `_heasarc` seam) answers the master-table row and link, a
+fake folder index (the `_get` seam) lists the served files as HEASARC's index does, and a fake opener
+(the `_open` seam) serves each file's gzipped bytes on each host's address (404, short, stalled or slow
+on request), so the resolve/select/stream/gunzip/store/reuse/reprocessing/encryption paths run without
+network or astroquery, against a throwaway store (the root conftest's `store` fixture; skipped with its
+reason without one). Each mission's selection is tested on a real ObsID folder's file names (IXPE
+01002901, NICER 6643010101, NuSTAR 30702017002) on all three hosts: what is opened and stored, which
+folders are never listed; every needed file's absence fails before any transfer; a 404, an answer short of
+its length, a stall and an exhausted `timeout_s` store nothing; a 200 MB file and a gzip file unpacking to
+200 MB pass with a tracemalloc peak under 32 MB; the timeouts fit each other. `live` tests (listing
+only) check the selection of 01002901, 6643010101 and 30702017002 on the real archive and stream one
+8.9 kB file from the `heasarc` and `aws` hosts.
 
 ## Changelog
 
@@ -275,3 +325,26 @@ gzip handling were pinned by a live NICER `acquire` run on 2026-06-17 (see
 - 2026-11-29 — Main's rulings: the IXPE selection and `IXPE_NEED` add the orbit files
   `hk/*_all_orb_*` (barycorr's `orbitfiles`; 01002901: 2.85 GiB stored); known issues recorded
   (component event files, the HTTPS listing).
+- 2026-11-30 — **Every mission stores only what its analysis reads, streamed file by file** (user ruling
+  after a live NICER acquire held 20 GB in memory for 2 h): astroquery's `download_data` (one tar, read
+  whole into memory) replaced by `download_obsid`'s own per-file streamed transfers from the `heasarc`,
+  `aws` (HTTPS) or `sciserver` host (`_source`, `_open`, `_stream`; `download`, `_fetch`, `_file_links`
+  and the whole-folder path removed; `MissionProfile.fetch` required). NICER: `xti/event_cl/`, `auxil/`,
+  `xti/products/` (`NICER_FETCH`, needs `NICER_NEED`); NuSTAR: `event_cl/`, `auxil/`, the `hk/` FPM and
+  OBEB housekeeping (`NUSTAR_FETCH`, needs `NUSTAR_NEED`). A read waiting 300 s for a byte fails
+  (`STALL_S`); `timeout_s` is the whole download's budget, default 14400 s (`TIMEOUT_S`); call ceiling
+  18000 s, lease 6 h. `ALGORITHM_VERSION` and the manifest's `algorithm_version` "3"; manifest text
+  names each mission's selection and the timeouts; `returns` unchanged. Tests: the selection per mission
+  and host on real file names, every needed file, 404, short answer, stall, budget, memory bound, the
+  timeouts' fit; `live` listings of NICER 6643010101 and NuSTAR 30702017002 and a small file streamed
+  from two hosts.
+- 2026-11-30 — Stateless review fixes: the folder index is read block by block under the download's
+  deadline (it could trickle past `timeout_s`); an HTTP answer stating no length and not chunked is
+  refused (a cut one could be stored whole); a file that does not gunzip, a malformed length, an
+  oversized index page fail as `HeasarcError` naming the file. Tests: a local HTTP server drives the real
+  opener (short, length-less, stalled, cut-chunked, non-gzip answers, a trickling index). Residuals in
+  Known issues.
+- 2026-11-30 — Main's ruling: a file cut off mid-transfer is resumed once by a range request from the
+  bytes written (`_open(start=)`, `_resumed`, `_stream`), within the deadline; a second cut or a range
+  the archive does not honour fails. Tests on the local server: a resumed file stored whole, a second cut,
+  a refused range.

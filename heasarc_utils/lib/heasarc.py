@@ -1,21 +1,25 @@
-"""HEASARC acquire engine — authoritative ObsID resolution + download.
+"""HEASARC acquire engine — authoritative ObsID resolution + per-file streamed download.
 
-The download mechanics are **mission-agnostic**: given a HEASARC master-table name,
-``astroquery.heasarc`` resolves an ObsID to its archive location and downloads it, for any mission.
-The archive's own link names the mission folder and tree (``.../FTP/ixpe/data/obs/01/01002901/``);
-astroquery unpacks an observation as ``<location>/<obsid>/``. The only per-mission knowledge — the
-master-table name, which file is the representative level-2 event, and which files of the ObsID
-folder a download fetches — lives in the ``MissionProfile`` registry (``MISSIONS``, keyed by
-HEASARC's name for the mission), the single extension point here.
+``astroquery.heasarc`` resolves an ObsID, for any mission, to its master-table row and its archive link
+(``query_tap -> locate_data``; https://astroquery.readthedocs.io/en/stable/heasarc/heasarc.html). The
+archive's own link names the mission folder and tree (``.../FTP/ixpe/data/obs/01/01002901/``). The
+download is this module's own: the files a mission's analysis reads are selected from the archive's
+HTTPS folder index (:func:`select`) and each is streamed to a file in blocks (:func:`download_obsid`),
+from HEASARC's HTTPS area, its copy on AWS S3 (over HTTPS) or the SciServer mount, so memory never grows
+with a file's size. A transfer with no byte for :data:`STALL_S` seconds, or past the call's
+``timeout_s``, fails loudly. (astroquery's own ``download_data`` is not used: on the HEASARC host it
+requests one tar of every link and reads the whole answer into memory before writing it, astroquery
+0.4.11 ``_download_heasarc`` -> ``_download_file(..., verbose=False)`` -> ``f.write(response.content)``.)
+
+The only per-mission knowledge — the master-table name, which file is the representative level-2 event,
+and which files of the ObsID folder a download fetches — lives in the ``MissionProfile`` registry
+(``MISSIONS``, keyed by HEASARC's name for the mission), the single extension point here.
 
 The master-table row also states the observation's processing (``processing_date``,
 ``software_version``, ``caldb_version``) and when it becomes public (``public_date``), columns all
 three registered master tables carry (HEASARC TAP schema, checked 2026-11-10): :func:`archive_state`
 reads them, and ``heasarc_help.acquire`` makes them part of what identifies a download, so a
 reprocessed or newly public observation is a new product.
-
-Grounded in the current ``astroquery.heasarc`` API (v0.4.x): ``query_tap -> locate_data ->
-download_data(location=...)``. See https://astroquery.readthedocs.io/en/stable/heasarc/heasarc.html
 
 ``astroquery`` is imported lazily (via :func:`_heasarc`) so this module imports cleanly without it and
 tests can inject a fake.
@@ -26,13 +30,18 @@ from __future__ import annotations
 import fnmatch
 import glob
 import gzip
+import http.client
+import io
 import math
 import os
 import posixpath
 import re
 import shutil
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from html.parser import HTMLParser
@@ -43,8 +52,9 @@ from typing import Callable
 LOCK_SUFFIX = ".gpg"
 
 __all__ = ["HeasarcError", "MissionProfile", "MISSIONS", "LOCK_SUFFIX", "split_lock", "is_locked",
-           "profile", "resolve", "archive_state", "file_state", "state_mismatch", "archive_path", "download", "download_obsid",
-           "gunzip_tree", "discover_master", "mjd_now", "matches", "list_folder", "select"]
+           "profile", "resolve", "archive_state", "file_state", "state_mismatch", "archive_path", "download_obsid",
+           "gunzip_tree", "discover_master", "mjd_now", "matches", "list_folder", "select", "STALL_S",
+           "TIMEOUT_S", "IXPE_FETCH", "IXPE_NEED", "NICER_FETCH", "NICER_NEED", "NUSTAR_FETCH", "NUSTAR_NEED"]
 
 
 def split_lock(name: str) -> tuple[str, bool]:
@@ -160,36 +170,6 @@ def archive_path(links, obsid: str) -> tuple[str, list[str]]:
     return folder, list(tree)
 
 
-def download(links, location: str, host: str | None = None,
-             timeout_s: float = 1800.0) -> None:
-    """Download resolved links into ``location`` via astroquery.
-
-    Every astroquery host unpacks an observation as ``<location>/<obsid>/`` (the archive's tar
-    is ObsID-rooted; the SciServer and S3 copies take the link's last folder), so the caller passes
-    the folder the ObsID's own folder belongs in. The folder is created first.
-
-    The astroquery ``Heasarc`` singleton carries a ``timeout`` attribute
-    (default 30 s) that its internal ``_download_heasarc`` passes directly to
-    the underlying HTTP transfer.  Large IXPE observations can exceed 1 GB and
-    need several minutes — the factory default is far too short.
-
-    This function temporarily raises ``h.timeout`` to ``timeout_s`` for the
-    duration of the call and restores the previous value on exit, so concurrent
-    or subsequent callers are unaffected.
-    """
-    os.makedirs(location, exist_ok=True)
-    h = _heasarc()
-    _prev_timeout = getattr(h, "timeout", None)
-    h.timeout = timeout_s
-    try:
-        kwargs = {"location": location}
-        if host is not None:
-            kwargs["host"] = host
-        h.download_data(links, **kwargs)
-    finally:
-        h.timeout = _prev_timeout
-
-
 def gunzip_tree(obs_dir: str) -> int:
     """Decompress every ``*.gz`` under the ObsID directory in place; return the count.
 
@@ -205,8 +185,12 @@ def gunzip_tree(obs_dir: str) -> int:
     for gz in sorted(glob.glob(os.path.join(root, "**", "*.gz"), recursive=True)):
         dest = gz[:-3]                      # strip the trailing ".gz"
         part = dest + ".part"
-        with gzip.open(gz, "rb") as fin, open(part, "wb") as fout:
-            shutil.copyfileobj(fin, fout, length=16 * 1024 * 1024)
+        try:
+            with gzip.open(gz, "rb") as fin, open(part, "wb") as fout:
+                shutil.copyfileobj(fin, fout, length=_BLOCK)
+        except (OSError, EOFError, zlib.error) as exc:  # cut short, not gzip, corrupt, or a full disk
+            raise HeasarcError(f"{os.path.relpath(gz, root)} could not be gunzipped ({exc!r}); nothing is "
+                               "stored") from exc
         os.replace(part, dest)
         os.remove(gz)
         count += 1
@@ -230,12 +214,12 @@ class MissionProfile:
     """A mission's acquire knowledge: master table, level-2 representative, and what a download fetches.
 
     ``fetch`` holds glob patterns (:func:`matches`) of the paths below the ObsID folder a download
-    fetches; empty, the whole folder is fetched. ``need`` holds patterns each of which must match a
-    fetched file, else the download fails before any transfer (so a needed file is never silently
-    missing)."""
+    fetches (what the mission's analysis reads, never the whole folder). ``need`` holds patterns each of
+    which must match a fetched file, else the download fails before any transfer (so a needed file is
+    never silently missing)."""
     catalog: str                                  # HEASARC master-table name
     level2: Callable[[list[str], str], str]       # (paths below the ObsID folder, obsid) -> one of them
-    fetch: tuple[str, ...] = ()
+    fetch: tuple[str, ...]
     need: tuple[str, ...] = ()
 
 
@@ -311,10 +295,43 @@ IXPE_FETCH = ("event_l2/*", "auxil/*", "README*", "readme*", "hk/*_det[123]_att_
 IXPE_NEED = (*(f"{folder}/*_det{n}_{kind}_*.fits*" for n in (1, 2, 3)
                for folder, kind in (("event_l2", "evt2"), ("hk", "att"))), "hk/*_all_orb_*.fits*")
 
+#: What a NICER analysis from the cleaned events reads (user ruling 2026-11-30): ``nicerl3-spect`` and
+#: ``nicerl3-lc`` take the cleaned event file ``clfile`` (``$CLDIR/ni$OBSID_0mpu7_cl.evt``), the filter
+#: file ``mkfile`` (``$INDIR/auxil/ni$OBSID.mkf``) and, for the 3C50 background model only, the
+#: unfiltered-all file ``ufafile`` (``$CLDIR/ni$OBSID_0mpu7_ufa.evt``) (HEASoft help ``nicerl3-spect``);
+#: ``nicerarf`` takes the attitude as ``attfile``, "the filter file or a NICER niNNNNNNNNNN.att file"
+#: (HEASoft help ``nicerarf``); ``barycorr`` takes the orbit file ``auxil/ni<obsid>.orb``. So: every file of
+#: ``xti/event_cl/`` and ``auxil/``, and the archive's own ``nicerl3`` products ``xti/products/`` when it has
+#: them (pha, rmf, arf; a few MB, e.g. 6643010101). Not fetched: ``xti/event_uf/`` and ``xti/hk/``, which
+#: only ``nicerl2`` reads to re-screen the events (the toolkit reduces no NICER data), and ``log/``. Needed:
+#: the cleaned event, the filter file and the attitude file (all present in 1050360101, 4690010101,
+#: 6643010101 and 2587020105, checked 2026-11-30); the ufa file is fetched when present, not needed.
+NICER_FETCH = ("xti/event_cl/*", "auxil/*", "xti/products/*")
+NICER_NEED = ("xti/event_cl/*_0mpu7_cl.evt*", "auxil/*.mkf*", "auxil/*.att*")
+#: What a NuSTAR analysis from the cleaned events reads (user ruling 2026-11-30): ``nuproducts`` reads,
+#: by default from its input directory, the cleaned event ``<stem><A|B>01_cl.evt``, the housekeeping file
+#: ``<stem><A|B>_fpm.hk``, the optical-axis file ``<stem><A|B>_oa.fits``, the DET1 reference file
+#: ``<stem><A|B>_det1.fits``, the mast aspect file ``<stem>_mast.fits``, the attitude file
+#: ``<stem>_att.fits``, the OBEB housekeeping file ``<stem>_obeb.hk`` (numkarf, ``arfmlicorr=yes``) and the
+#: orbit file ``<stem>_orb.fits`` (``barycorr=yes``; its example passes ``<stem>A.attorb``) (HEASoft help
+#: ``nuproducts``; the stems from HEASoft 6.37.1's ``nuproducts`` ``%InFilesExt`` and ``libnustarperl.pl``).
+#: The archive keeps the event-derived ones in ``event_cl/``, the attitude and orbit in ``auxil/``, the
+#: housekeeping in ``hk/`` (checked 2026-11-30 on 10002008001, 30702017002, 80902318002). So: every file of
+#: ``event_cl/`` (each mode's cleaned events and GTIs, the mast, PSD, mkf and attorb files) and ``auxil/``,
+#: and from ``hk/`` only the ``_fpm.hk`` and ``_obeb.hk`` files. Not fetched: ``event_uf/`` (the unfiltered
+#: events ``nupipeline`` reads to re-screen, 2.1 GB of 4.0 for 30702017002), the rest of ``hk/``, the
+#: top-level ``pipe.log`` and catalogue. Needed: both modules' 01 cleaned events, housekeeping, optical-axis
+#: and DET1 files, the mast aspect and the attitude file (all present in the three listings).
+NUSTAR_FETCH = ("event_cl/*", "auxil/*", "hk/*_fpm.hk*", "hk/*_obeb.hk*")
+NUSTAR_NEED = (*(f"{folder}/*{m}{kind}*" for m in "AB"
+                 for folder, kind in (("event_cl", "01_cl.evt"), ("event_cl", "_oa.fits"),
+                                      ("event_cl", "_det1.fits"), ("hk", "_fpm.hk"))),
+               "event_cl/*_mast.fits*", "auxil/*_att.fits*")
+
 MISSIONS: dict[str, MissionProfile] = {
     "ixpe": MissionProfile(catalog="ixmaster", level2=_ixpe_level2, fetch=IXPE_FETCH, need=IXPE_NEED),
-    "nicer": MissionProfile(catalog="nicermastr", level2=_nicer_level2),
-    "nustar": MissionProfile(catalog="numaster", level2=_nustar_level2),
+    "nicer": MissionProfile(catalog="nicermastr", level2=_nicer_level2, fetch=NICER_FETCH, need=NICER_NEED),
+    "nustar": MissionProfile(catalog="numaster", level2=_nustar_level2, fetch=NUSTAR_FETCH, need=NUSTAR_NEED),
 }
 
 
@@ -380,10 +397,17 @@ def _reaches(folder: str, pattern: str) -> bool:
     return len(wanted) > len(parts) and all(fnmatch.fnmatchcase(a, b) for a, b in zip(parts, wanted))
 
 
-def _get(url: str, timeout_s: float) -> str:
-    """The text of the page at ``url`` (the test seam for the archive's folder index)."""
-    with urllib.request.urlopen(url, timeout=timeout_s) as answer:
-        return answer.read().decode(answer.headers.get_content_charset() or "latin-1")
+def _get(url: str, timeout_s: float, deadline: float | None = None) -> str:
+    """The text of the page at ``url`` (the test seam for the archive's folder index), read one block at a
+    time like a file (:func:`_copy`), so the download's ``deadline`` bounds it too; at most 4 MiB (an
+    index page of the archive is a few kB)."""
+    page = io.BytesIO()
+    with _open(url, timeout_s) as answer:
+        try:
+            _copy(answer, page, deadline=deadline, limit=4 * 2**20)
+        except HeasarcError as exc:
+            raise HeasarcError(f"the folder index {url}: {exc}; nothing is stored") from None
+        return page.getvalue().decode(answer.headers.get_content_charset() or "latin-1")
 
 
 class _Links(HTMLParser):
@@ -398,14 +422,14 @@ class _Links(HTMLParser):
             self.hrefs += [v for k, v in attrs if k == "href" and v]
 
 
-def list_folder(url: str, timeout_s: float = 1800.0) -> tuple[list[str], list[str]]:
+def list_folder(url: str, timeout_s: float = 300.0, deadline: float | None = None) -> tuple[list[str], list[str]]:
     """``(files, folders)`` directly in the archive folder ``url`` names, read from its HTTPS index in
     Apache's simple-list form (``?F=0``, mod_autoindex: https://httpd.apache.org/docs/2.4/mod/mod_autoindex.html#query;
     HEASARC's ``FTP/`` area answers so, checked 2026-11-29). Only relative links naming an entry count
     (the parent link is absolute, the sort links start with ``?``, a link naming a scheme is no entry);
     a folder's link ends in ``/``."""
     page = _Links()
-    page.feed(_get(url.rstrip("/") + "/?F=0", timeout_s))
+    page.feed(_get(url.rstrip("/") + "/?F=0", timeout_s, deadline))
     names = [urllib.parse.unquote(h) for h in page.hrefs
              if not h.startswith(("/", "?", "#", ".")) and ":" not in h]
     files = sorted({n for n in names if "/" not in n})
@@ -413,82 +437,182 @@ def list_folder(url: str, timeout_s: float = 1800.0) -> tuple[list[str], list[st
     return files, folders
 
 
-def select(url: str, patterns, timeout_s: float = 1800.0, _below: str = "") -> list[str]:
+def select(url: str, patterns, timeout_s: float = 300.0, deadline: float | None = None, _below: str = "") -> list[str]:
     """The paths below the archive folder ``url`` names that match one of ``patterns``
-    (:func:`matches`), relative to it and sorted; only folders a pattern can reach are listed."""
-    files, folders = list_folder(url.rstrip("/") + "/" + _below, timeout_s)
+    (:func:`matches`), relative to it and sorted; only folders a pattern can reach are listed.
+    ``timeout_s`` bounds each read of an index page (a stall), ``deadline`` (a ``time.monotonic`` value)
+    the whole listing."""
+    files, folders = list_folder(url.rstrip("/") + "/" + _below, timeout_s, deadline)
     out = [_below + f for f in files if any(matches(_below + f, p) for p in patterns)]
     for name in folders:
         if any(_reaches(_below + name, p) for p in patterns):
-            out += select(url, patterns, timeout_s, _below + name + "/")
+            out += select(url, patterns, timeout_s, deadline, _below + name + "/")
     return sorted(out)
 
 
-def _file_links(links, rels: list[str]):
-    """A links table naming the files ``rels`` below the ObsID folder ``links`` names, in each host's
-    column ``links`` has (``access_url``, ``sciserver``, ``aws``: locate_data derives the latter two from
-    the first, each ending in the ObsID folder's ``/``)."""
-    from astropy.table import Table  # the archive environment holds it; imported where it is used
-
-    columns = [c for c in ("access_url", "sciserver", "aws") if c in getattr(links, "colnames", links)]
-    table = {c: [str(links[c][0]).rstrip("/") + "/" + rel for rel in rels] for c in columns}
-    table["error_message"] = [""] * len(rels)
-    return Table(table)
-
-
-def _fetch(links, rels: list[str], folder: str, *, host: str | None, timeout_s: float) -> None:
-    """Download the files ``rels`` (paths below the ObsID folder) into ``folder`` at those paths. One
-    astroquery call per archive folder, into a folder of its own: hosts land a file link differently
-    (the HEASARC tar under ``<obsid>/<path>``, checked 2026-11-29; S3 and SciServer at the file's name,
-    astroquery 0.4.11's ``_download_s3``/``_copy_sciserver``), so each file is found by its name in its
-    folder's download and must be there exactly once."""
-    groups: dict[str, list[str]] = {}
-    for rel in rels:
-        groups.setdefault(posixpath.dirname(rel), []).append(rel)
-    for k, (parent, group) in enumerate(sorted(groups.items())):
-        location = os.path.join(folder, ".download", str(k))
-        download(_file_links(links, group), location, host=host, timeout_s=timeout_s)
-        landed: dict[str, list[str]] = {}
-        for here, _dirs, files in os.walk(location):
-            for name in files:
-                landed.setdefault(name, []).append(os.path.join(here, name))
-        for rel in group:
-            found = landed.get(posixpath.basename(rel), [])
-            if len(found) != 1:
-                raise HeasarcError(f"the download of {rel} yielded {len(found)} files of that name")
-            os.makedirs(os.path.join(folder, parent), exist_ok=True)
-            os.replace(found[0], os.path.join(folder, rel))
-    shutil.rmtree(os.path.join(folder, ".download"), ignore_errors=True)
+#: A transfer that receives no byte for this long has stalled and fails (seconds; it bounds every read of
+#: a folder index or a file). HEASARC's server answers within seconds; five silent minutes is no slow link.
+STALL_S = 300.0
+#: The default budget of one ObsID's download, listing included (seconds). Derived from the largest
+#: selection seen and a slow link: NICER 2587020105 (the longest NICER exposure, 35 ks) selects 8.0 GB
+#: (compressed, as the archive serves it; listings of 2026-11-30) and NuSTAR and IXPE selections are
+#: smaller (2.0 GB for 30702017002, 1.6 GB for IXPE 01002901); this host fetched from HEASARC at 1.06 MB/s
+#: and from its S3 copy at 1.8 MB/s (2026-11-30). 10 GiB at 1 MB/s takes 10,700 s; 4 h leaves a quarter
+#: for a slower link.
+TIMEOUT_S = 14400.0
+#: Bytes read at once: memory holds one block, whatever a file's size.
+_BLOCK = 1 << 20
+#: HEASARC's archive over HTTPS, and its copies: the AWS S3 bucket ``nasa-heasarc`` over HTTPS ("Simply
+#: replace the beginning of the traditional access URL with the AWS S3 bucket address", HEASARC's
+#: https://heasarc.gsfc.nasa.gov/docs/archive/cloud.html) and SciServer's mount of the archive at
+#: ``/FTP/`` (astroquery 0.4.11's ``locate_data`` and ``_copy_sciserver``). Each names a file by its path
+#: below ``FTP/``.
+_HOSTS = {"heasarc": "https://heasarc.gsfc.nasa.gov/FTP/", "aws": "https://nasa-heasarc.s3.amazonaws.com/",
+          "sciserver": "/FTP/"}
 
 
-def download_obsid(links, obsid: str, folder: str, *, fetch=(), need=(), host: str | None = None,
-                   timeout_s: float = 1800.0) -> list[str]:
-    """Download the ObsID ``links`` name into ``folder`` and return the paths of its files, relative to
-    ``folder`` and in posix form, gunzipped (:func:`gunzip_tree`).
+class _Overdue(Exception):
+    """The download outlasted its ``timeout_s``."""
 
-    With no ``fetch`` patterns the whole ObsID folder is downloaded: astroquery unpacks it to
-    ``<location>/<obsid>/``, whose contents are moved up into ``folder`` (everything else the download
-    left is removed). With ``fetch`` patterns only the archive's files matching one of them
-    (:func:`select`, from the archive's folder index) are downloaded, each at its path; a ``need``
-    pattern no such file matches fails before any transfer. Raises :class:`HeasarcError` when the
-    download yields no ObsID folder, a needed file is absent, or a file does not arrive."""
-    if fetch:
-        url = str(links["access_url"][0])
-        rels = select(url, fetch, timeout_s)
+
+def _source(url: str, rel: str, host: str | None) -> str:
+    """Where ``host`` (default ``heasarc``) serves the file ``rel`` below the ObsID folder ``url``
+    (``.../FTP/<mission>/.../<obsid>/``, the archive link :func:`archive_path` checked): a URL, or a path
+    on the SciServer mount."""
+    if host not in (None, *_HOSTS):
+        raise HeasarcError(f"unknown host {host!r}; one of {sorted(_HOSTS)}")
+    below = "/".join(p for p in url.split("FTP/", 1)[1].split("/") if p) + "/" + rel
+    root = _HOSTS[host or "heasarc"]
+    return root + (below if root.startswith("/") else urllib.parse.quote(below))
+
+
+def _open(source: str, stall_s: float, start: int = 0):
+    """The binary stream of ``source`` from byte ``start``: a URL opened with ``stall_s`` as the bound of
+    every socket wait (connect, TLS, each read; not the DNS lookup), asking ``Range: bytes=<start>-``
+    past byte 0 (RFC 9110 §14.2), or a file of the SciServer mount (the test seam for the archive's files
+    and index pages)."""
+    if source.startswith("/"):
+        fh = open(source, "rb")
+        fh.seek(start)
+        return fh
+    if start:
+        return urllib.request.urlopen(urllib.request.Request(source, headers={"Range": f"bytes={start}-"}),
+                                      timeout=stall_s)
+    return urllib.request.urlopen(source, timeout=stall_s)
+
+
+class _Short(HeasarcError):
+    """An answer ended before the length it stated."""
+
+
+def _copy(src, out, *, deadline: float | None, limit: int | None = None) -> int:
+    """Copy the stream ``src`` into ``out`` one block at a time (``read1``: whatever one read brings, so a
+    slow answer is checked against ``deadline`` as it arrives) and return the bytes copied. An HTTP answer
+    must state its length (``Content-Length``) or come chunked (whose framing http.client checks), and an
+    answer shorter than its length is incomplete: both raise, so a cut answer is never taken whole. More
+    than ``limit`` bytes raise too."""
+    headers = getattr(src, "headers", None)
+    expected = None
+    if headers is not None:
+        length = headers.get("Content-Length")
+        chunked = "chunked" in (headers.get("Transfer-Encoding") or "").lower()
+        if length is None and not chunked:
+            raise HeasarcError("the answer states no length, so a cut answer could not be told from a whole one")
+        try:
+            expected = None if chunked else int(length)
+        except ValueError:
+            raise HeasarcError(f"the answer states the length {length!r}") from None
+    n = 0
+    while block := src.read1(_BLOCK):
+        out.write(block)
+        n += len(block)
+        if deadline is not None and time.monotonic() > deadline:
+            raise _Overdue
+        if limit is not None and n > limit:
+            raise HeasarcError(f"the answer exceeds {limit} bytes")
+    if expected is not None and n != expected:
+        raise _Short(f"the answer ended after {n} of its {expected} bytes")
+    return n
+
+
+def _resumed(src, start: int) -> None:
+    """Check that the answer to ``Range: bytes=<start>-`` is that range: ``206 Partial Content`` whose
+    ``Content-Range`` starts at ``start`` (RFC 9110 §14.4, §15.3.7); else raise."""
+    found = (getattr(src, "headers", None) or {}).get("Content-Range") or ""
+    if getattr(src, "status", None) != 206 or not found.startswith(f"bytes {start}-"):
+        raise HeasarcError(f"asked to resume from byte {start}, the archive answered {getattr(src, 'status', None)} "
+                           f"{found!r}")
+
+
+def _stream(source: str, dest: str, *, stall_s: float, deadline: float) -> int:
+    """Copy ``source`` to the file ``dest`` (:func:`_copy`) and return the bytes written. Written to
+    ``dest.part`` and renamed once complete. An HTTP answer cut off after it began (it ended short of its
+    length, the connection broke, or no byte came for ``stall_s``) is resumed once from the bytes already
+    written, by a range request (a plain one when no byte came), within the same deadline; a second cut
+    fails."""
+    part = dest + ".part"
+    with open(part, "wb") as out:
+        for resume in (False, True):
+            start = out.tell()
+            with _open(source, stall_s, start) as src:
+                try:
+                    if start:  # a cut before any byte is asked again whole
+                        _resumed(src, start)
+                    _copy(src, out, deadline=deadline)
+                    break
+                except (_Short, TimeoutError, http.client.HTTPException, ConnectionError) as exc:
+                    if resume or source.startswith("/"):
+                        if isinstance(exc, HeasarcError):
+                            raise HeasarcError(f"{source}: {exc}; nothing is stored") from None
+                        raise
+                except HeasarcError as exc:
+                    raise HeasarcError(f"{source}: {exc}; nothing is stored") from None
+        n = out.tell()
+    os.replace(part, dest)
+    return n
+
+
+def download_obsid(links, obsid: str, folder: str, *, fetch, need=(), host: str | None = None,
+                   timeout_s: float = TIMEOUT_S, stall_s: float = STALL_S) -> list[str]:
+    """Download the files of the ObsID ``links`` name that match one of ``fetch`` into ``folder`` at their
+    paths below the ObsID folder, gunzip them (:func:`gunzip_tree`), and return those paths (posix form).
+
+    The files are those the archive's HTTPS folder index lists (:func:`select`); a ``need`` pattern no
+    such file matches fails before any transfer. Each file is then streamed from ``host`` (``heasarc``,
+    the default; ``aws``; ``sciserver``) to its path, one block in memory at a time. Raises
+    :class:`HeasarcError` when a needed file is absent, a transfer fails or stops short, no byte arrives
+    for ``stall_s`` seconds, or the whole download outlasts ``timeout_s``."""
+    deadline = time.monotonic() + timeout_s
+    url = str(links["access_url"][0])
+    done = 0
+    rel = "the folder index"
+    try:
+        rels = select(url, fetch, stall_s, deadline)
         missing = [p for p in need if not any(matches(r, p) for r in rels)]
         if missing:
             raise HeasarcError(f"the archive's ObsID folder {obsid}/ holds no file matching {missing}, which "
                                "an analysis of this mission needs; nothing is downloaded")
-        _fetch(links, rels, folder, host=host, timeout_s=timeout_s)
-    else:
-        location = os.path.join(folder, ".download")
-        download(links, location, host=host, timeout_s=timeout_s)
-        obs_dir = os.path.join(location, str(obsid))
-        if not os.path.isdir(obs_dir):
-            raise HeasarcError(f"the download produced no folder {obsid}/ for ObsID {obsid!r}")
-        for name in os.listdir(obs_dir):
-            os.replace(os.path.join(obs_dir, name), os.path.join(folder, name))
-        shutil.rmtree(location)
+        for rel in rels:
+            os.makedirs(os.path.join(folder, posixpath.dirname(rel)), exist_ok=True)
+            done += _stream(_source(url, rel, host), os.path.join(folder, rel), stall_s=stall_s, deadline=deadline)
+    except _Overdue:
+        raise HeasarcError(f"ObsID {obsid}: the download did not finish within timeout_s={timeout_s:g} s "
+                           f"(at {rel}, {done} bytes of earlier files received); nothing is stored. Call again "
+                           "later, with a longer timeout_s for a slow link") from None
+    except TimeoutError as exc:  # a socket read waited stall_s for a byte
+        raise HeasarcError(f"ObsID {obsid}: the download of {rel} stalled: no byte arrived for {stall_s:.0f} s "
+                           f"({done} bytes of earlier files received); nothing is stored. Call again later") from exc
+    except http.client.HTTPException as exc:  # an answer the server broke off (e.g. IncompleteRead)
+        raise HeasarcError(f"ObsID {obsid}: the download of {rel} broke off ({exc!r}); nothing is stored") from exc
+    except urllib.error.HTTPError as exc:
+        raise HeasarcError(f"ObsID {obsid}: the archive answered {exc.code} {exc.reason} for {rel}; "
+                           "nothing is stored") from exc
+    except OSError as exc:  # a refused or reset connection (urllib.error.URLError is one)
+        reason = getattr(exc, "reason", exc)
+        if isinstance(reason, TimeoutError):
+            raise HeasarcError(f"ObsID {obsid}: the download of {rel} stalled: no answer for {stall_s:.0f} s; "
+                               "nothing is stored. Call again later") from exc
+        raise HeasarcError(f"ObsID {obsid}: the download of {rel} failed ({reason}); nothing is stored") from exc
     gunzip_tree(folder)
     out = []
     for here, _dirs, files in os.walk(folder):

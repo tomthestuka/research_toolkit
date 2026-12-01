@@ -1,20 +1,24 @@
-"""acquire against a fake archive (the ``_heasarc`` seam) and a throwaway store (root conftest
-``store``): what a download stores, when it is answered from the store, and every refusal."""
+"""acquire against a fake archive (the ``_heasarc``, ``_get`` and ``_open`` seams) and a throwaway store
+(root conftest ``store``): what a download stores, when it is answered from the store, and every refusal."""
 
+import contextlib
 import gzip
+import io
 import os
-import posixpath
+import time
+import tracemalloc
+import urllib.error
 from pathlib import PurePosixPath
 
 import pytest
+import yaml
 
 import storelib
 from heasarc_utils.lib import heasarc
-from heasarc_utils.lib.heasarc_help import ALGORITHM_VERSION, KIND, TOOL, acquire
+from heasarc_utils.lib.heasarc_help import ALGORITHM_VERSION, KIND, LEASE_S, TOOL, acquire
 
-# The level-2 file each mission's download holds, below its ObsID folder. Fresh archive downloads are
-# gzipped (the live run of 2026-06-17 confirmed this); acquire gunzips them, so the stored file is the
-# plain twin (``_plain``).
+# The level-2 file each mission's download holds, below its ObsID folder. Archive files are gzipped;
+# acquire gunzips them, so the stored file is the plain twin (``_plain``).
 LEVEL2_REL = {
     "ixpe": "event_l2/ixpe{obsid}_det1_evt2_v01.fits.gz",
     "nicer": "xti/event_cl/ni{obsid}_0mpu7_cl.evt.gz",
@@ -25,15 +29,20 @@ OBSID = {"ixpe": "01002901", "nicer": "4690010101", "nustar": "30702017002"}
 # these ObsIDs, 2026-11-04).
 TREE = {"ixpe": "data/obs/01", "nicer": "data/obs/2022_02", "nustar": "data/obs/07/3"}
 IXPE_LOCKED_REL = "event_l2/ixpe{obsid}_det1_evt2_v03.fits.gz" + heasarc.LOCK_SUFFIX
-# The Level-1 attitude files an IXPE download must hold (ixpecalcarf's attfiles), one per detector unit.
-# The level-2 events of the other two detector units and the Level-1 attitude files (ixpecalcarf's
-# attfiles), one per detector unit: an IXPE download must hold them all.
+# The level-2 events of the other two detector units, the Level-1 attitude files (ixpecalcarf's
+# attfiles), one per detector unit, and the orbit file: an IXPE download must hold them all.
 IXPE_REST = [*(f"event_l2/ixpe{{obsid}}_det{n}_evt2_v01.fits.gz" for n in (2, 3)),
             *(f"hk/ixpe{{obsid}}_det{n}_att_v03.fits.gz" for n in (1, 2, 3)), "hk/ixpe{obsid}_all_orb_v03.fits.gz"]
 IXPE_REST_LOCKED = [rel + heasarc.LOCK_SUFFIX for rel in IXPE_REST]
-# What a fake archive serves for a mission when a test names no files.
-DEFAULT_FILES = {"ixpe": [LEVEL2_REL["ixpe"], *IXPE_REST], "nicer": [LEVEL2_REL["nicer"]],
-                 "nustar": [LEVEL2_REL["nustar"]]}
+# The filter and attitude files a NICER download must hold besides its cleaned event.
+NICER_REST = ["auxil/ni{obsid}.mkf.gz", "auxil/ni{obsid}.att.gz"]
+# The files a NuSTAR download must hold besides FPMA's cleaned event.
+NUSTAR_REST = ["event_cl/nu{obsid}B01_cl.evt.gz", "event_cl/nu{obsid}_mast.fits.gz", "auxil/nu{obsid}_att.fits.gz",
+               *(f"event_cl/nu{{obsid}}{m}_{kind}.fits.gz" for m in "AB" for kind in ("oa", "det1")),
+               *(f"hk/nu{{obsid}}{m}_fpm.hk.gz" for m in "AB")]
+# What a fake archive serves for a mission when a test names no files: what its analysis needs.
+DEFAULT_FILES = {"ixpe": [LEVEL2_REL["ixpe"], *IXPE_REST], "nicer": [LEVEL2_REL["nicer"], *NICER_REST],
+                 "nustar": [LEVEL2_REL["nustar"], *NUSTAR_REST]}
 # The ObsID folder HEASARC serves for IXPE 01002901 (its folder index, 2026-11-29), README added.
 IXPE_ARCHIVE = [
     *(f"event_l1/ixpe{{obsid}}_det{n}_evt1_v02.fits.gz" for n in (1, 2, 3)),
@@ -46,6 +55,43 @@ IXPE_ARCHIVE = [
     *(f"hk/ixpe{{obsid}}_det{n}_{kind}.fits.gz" for n in (1, 2, 3) for kind in ("att_v03", "gti_v02")),
     "README",
 ]
+# The ObsID folder HEASARC serves for NICER 6643010101 (its folder index, 2026-11-30).
+NICER_ARCHIVE = [
+    "auxil/ni{obsid}.att.gz", "auxil/ni{obsid}.cat", "auxil/ni{obsid}.mkf.gz", "auxil/ni{obsid}.orb.gz",
+    "log/ni{obsid}_errlog.html", "log/ni{obsid}_joblog.html",
+    "xti/event_cl/ni{obsid}_0mpu7_cl.evt.gz", "xti/event_cl/ni{obsid}_0mpu7_ufa.evt.gz",
+    *(f"xti/event_uf/ni{{obsid}}_0mpu{n}_uf.evt.gz" for n in range(7)),
+    *(f"xti/hk/ni{{obsid}}_0mpu{n}.hk.gz" for n in range(7)),
+    "xti/products/ni{obsid}_lc.png", "xti/products/ni{obsid}mpu7.arf.gz", "xti/products/ni{obsid}mpu7.rmf.gz",
+    "xti/products/ni{obsid}mpu7_bg.pha.gz", "xti/products/ni{obsid}mpu7_sr.pha.gz",
+]
+# The ObsID folder HEASARC serves for NuSTAR 30702017002 (its folder index, 2026-11-30), modes 03-05 cut.
+NUSTAR_ARCHIVE = [
+    "nu{obsid}.cat.gz", "pipe.log", "auxil/NUSTAR_TLE_ARCHIVE.txt.2022139", "auxil/nu{obsid}_att.fits.gz",
+    "auxil/nu{obsid}_orb.fits.gz",
+    *(f"event_cl/nu{{obsid}}{m}{kind}" for m in "AB" for kind in (
+        ".attorb.gz", ".mkf.gz", "01_cl.evt.gz", "01_gti.fits.gz", "01_im.gif", "01_sk.img.gz", "01_src.reg",
+        "02_cl.evt.gz", "06_cl.evt.gz", "_bp.fits.gz", "_det1.fits.gz", "_hp.fits.gz", "_oa.fits.gz")),
+    "event_cl/nu{obsid}_mast.fits.gz", "event_cl/nu{obsid}_psd.fits.gz", "event_cl/nu{obsid}_psdcorr.fits.gz",
+    *(f"event_uf/nu{{obsid}}{m}_uf.evt.gz" for m in "AB"),
+    *(f"hk/nu{{obsid}}{m}_{kind}" for m in "AB" for kind in ("dspx.fits.gz", "fpm.hk.gz")),
+    *(f"hk/nu{{obsid}}_{kind}" for kind in ("ceb.hk.gz", "chu123.fits.gz", "chu4.fits.gz", "eng.hk.gz",
+                                              "met.fits.gz", "obeb.hk.gz")),
+]
+ARCHIVE = {"ixpe": IXPE_ARCHIVE, "nicer": NICER_ARCHIVE, "nustar": NUSTAR_ARCHIVE}
+
+
+def _wanted(mission, files):
+    """The files of an ObsID folder a mission's analysis reads, by hand from the brief's rules (not from the
+    engine's patterns): IXPE event_l2/, auxil/, README, the attitude and orbit files; NICER xti/event_cl/,
+    auxil/, xti/products/; NuSTAR event_cl/, auxil/, the FPM and OBEB housekeeping."""
+    def keep(r):
+        if mission == "ixpe":
+            return r.startswith(("event_l2/", "auxil/")) or r == "README" or "_att_" in r or "_all_orb_" in r
+        if mission == "nicer":
+            return r.startswith(("xti/event_cl/", "auxil/", "xti/products/"))
+        return r.startswith(("event_cl/", "auxil/")) or r.endswith(("_fpm.hk.gz", "_obeb.hk.gz"))
+    return sorted(r for r in files if keep(r))
 
 
 def _url(mission, obsid, tree=None):
@@ -68,15 +114,12 @@ def _fits(softver=SOFTVER, caldbver=CALDBVER) -> bytes:
     return "".join(c.ljust(80) for c in cards).ljust(2880).encode("ascii")
 
 
-def _write(path, data=None, *, softver=SOFTVER):
-    """A fixture file: an event file (``.fits``/``.evt``) is a FITS file stating ``softver``, anything
-    else one byte; a ``.gz`` path gets valid gzip content (as an archive download has)."""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    plain = path[:-3] if path.endswith(".gz") else path
-    if data is None:
-        data = _fits(softver) if plain.endswith((".fits", ".evt")) else b"x"
-    with (gzip.open(path, "wb") if path.endswith(".gz") else open(path, "wb")) as fh:
-        fh.write(data)
+def _bytes(rel, *, softver=SOFTVER) -> bytes:
+    """What the archive serves for ``rel``: an event file (``.fits``/``.evt``) is a FITS file stating
+    ``softver``, anything else one byte; a ``.gz`` name gets gzip content (as the archive serves it)."""
+    plain = rel[:-3] if rel.endswith(".gz") else rel
+    data = _fits(softver) if plain.endswith((".fits", ".evt")) else b"x"
+    return gzip.compress(data) if rel.endswith(".gz") else data
 
 
 def _row(processing_date, public_date=None):
@@ -86,13 +129,8 @@ def _row(processing_date, public_date=None):
 
 
 def _links(base: str) -> dict:
-    """What astroquery 0.4.11's ``locate_data`` answers for an ObsID: its link, and the SciServer and S3
-    columns it derives from that link (``/FTP/<path>``; ``<S3 URL scheme>nasa-heasarc/<path>``). The S3
-    column's scheme is an opaque stand-in here (the toolkit's store-access check refuses an S3 URL in
-    its code): the engine only appends a file's path to each column's own ObsID value."""
-    sciserver = f"/FTP/{base.split('FTP/')[1]}".replace("//", "/")
-    return {"access_url": [base], "sciserver": [sciserver], "aws": [f"mirror://nasa-heasarc/{sciserver[5:]}"],
-            "error_message": [""]}
+    """What astroquery 0.4.11's ``locate_data`` answers for an ObsID: its link (the engine reads only it)."""
+    return {"access_url": [base], "error_message": [""]}
 
 
 def _index(base: str, served: list[str], url: str) -> str:
@@ -108,18 +146,36 @@ def _index(base: str, served: list[str], url: str) -> str:
             "<body><h1>Index</h1>\n<ul>" + "\n".join(items) + "\n</ul>\n</body></html>")
 
 
+class _Answer(io.BytesIO):
+    """An HTTP answer as ``urllib`` gives it: a binary stream with ``read1``, its status and headers; past
+    byte ``start`` a range answer (206, ``Content-Range``)."""
+
+    def __init__(self, data: bytes, length: int | None = None, start: int = 0, total: int | None = None):
+        super().__init__(data)
+        self.status = 206 if start else 200
+        self.headers = {"Content-Length": str(len(data) if length is None else length)}
+        if start:
+            self.headers["Content-Range"] = f"bytes {start}-{total - 1}/{total}"
+
+
+#: Where each host serves the ObsID folder of the fake archive: ``_source``'s roots, written out here.
+HOST_ROOT = {None: "https://heasarc.gsfc.nasa.gov/FTP/", "heasarc": "https://heasarc.gsfc.nasa.gov/FTP/",
+             "aws": "https://nasa-heasarc.s3.amazonaws.com/", "sciserver": "/FTP/"}
+
+
 def _fake(mission, obsid, *, processing_date, found=True, files=None, folder=None, public_date=None,
-          downloads=None, tree=None, softver=SOFTVER, requested=None, flat=False, lost=(), listed=None):
-    """A fake Heasarc: its row carries ``processing_date`` (unique per test, so each test's recipe is
-    its own); its archive serves ``files`` (default: ``DEFAULT_FILES``) below the ObsID folder. A link to
-    the ObsID folder lands every file under ``<location>/<obsid>/``; a link to one file lands it there
-    too (the HEASARC tar), or at ``<location>/<name>`` with ``flat`` (S3, SciServer), or both with
-    ``flat="both"`` (no host does: a landing that cannot be told apart). A file in ``lost``
-    is listed but never delivered. ``requested`` collects every link downloaded, ``listed`` every
-    folder index read. Returns
-    ``(the class, its folder index)``."""
+          downloads=None, tree=None, softver=SOFTVER, requested=None, lost=(), listed=None, short=(),
+          stall=(), slow=0.0, read_timeouts=None):
+    """A fake archive: ``(its Heasarc class, its folder index, its file opener)``. Its row carries
+    ``processing_date`` (unique per test, so each test's recipe is its own); it serves ``files`` (default
+    ``DEFAULT_FILES``) below the ObsID folder, on every host. A file in ``lost`` is listed but answers 404;
+    one in ``short`` ends before its ``Content-Length``; one in ``stall`` waits for ever (a socket timeout);
+    ``slow`` seconds pass per block read. ``requested`` collects every file opened as ``(host root, path)``,
+    ``downloads`` one entry per file opened, ``listed`` every folder index read, ``read_timeouts`` the
+    per-read bound each index read and file open was given."""
     served = [r.format(obsid=obsid) for r in (files if files is not None else DEFAULT_FILES[mission])]
     base = _url(folder or mission, obsid, tree=tree or TREE.get(mission, "data/obs"))
+    below = f"{folder or mission}/{tree or TREE.get(mission, 'data/obs')}/{obsid}/"
 
     class _Result:
         def to_table(self):
@@ -135,33 +191,38 @@ def _fake(mission, obsid, *, processing_date, found=True, files=None, folder=Non
         def locate_data(cls, tab, catalog_name=None):
             return _links(base)
 
-        @classmethod
-        def download_data(cls, links, location=None, host=None):
-            if downloads is not None:
-                downloads.append(cls.timeout)
-            column = {None: "access_url", "heasarc": "access_url"}.get(host, host)  # astroquery's host column
-            root = _links(base)[column][0]
-            for url, link in zip(map(str, links["access_url"]), map(str, links[column])):
-                if requested is not None:
-                    requested.append(url)
-                assert url.startswith(base) and link.startswith(root), (url, link)
-                rel = link[len(root):]
-                assert rel == url[len(base):], "every host's column names the same file"
-                for f in served:
-                    if f in lost or (rel and f != rel):
-                        continue
-                    # astroquery unpacks the observation as <location>/<obsid>/ (every host)
-                    if not (rel and flat) or flat == "both":
-                        _write(os.path.join(location, obsid, f), softver=softver)
-                    if rel and flat:
-                        _write(os.path.join(location, posixpath.basename(f)), softver=softver)
-
-    def index(url, timeout_s):
+    def index(url, timeout_s, deadline=None):
+        if read_timeouts is not None:
+            read_timeouts.append(timeout_s)
         if listed is not None:
             listed.append(url[len(base):])
         return _index(base, served, url)
 
-    return FakeHeasarc, index
+    def opener(source, stall_s, start=0):
+        if read_timeouts is not None:
+            read_timeouts.append(stall_s)
+        root = next(r for r in sorted(set(HOST_ROOT.values()), key=len, reverse=True) if source.startswith(r))
+        assert source.startswith(root + below), source
+        rel = source[len(root + below):]
+        assert rel in served, rel
+        if requested is not None:
+            requested.append((root, rel))
+        if downloads is not None:
+            downloads.append(rel)
+        if rel in lost:
+            raise urllib.error.HTTPError(source, 404, "Not Found", {}, None)
+        whole = _bytes(rel, softver=softver)
+        data = whole[start:]
+        answer = _Answer(data[: len(data) // 2] if rel in short else data, length=len(data), start=start,
+                         total=len(whole))
+        if rel in stall:
+            answer.read1 = lambda n: (_ for _ in ()).throw(TimeoutError("timed out"))
+        elif slow:
+            read1 = answer.read1
+            answer.read1 = lambda n: (time.sleep(slow), read1(1))[1]
+        return answer
+
+    return FakeHeasarc, index, opener
 
 
 @pytest.fixture
@@ -172,9 +233,10 @@ def archive(store, tmp_path, monkeypatch):
 
     def install(mission, obsid, **fake):
         fake.setdefault("processing_date", date)
-        cls, index = _fake(mission, obsid, **fake)
+        cls, index, opener = _fake(mission, obsid, **fake)
         monkeypatch.setattr(heasarc, "_heasarc", lambda: cls)
         monkeypatch.setattr(heasarc, "_get", index)
+        monkeypatch.setattr(heasarc, "_open", opener)
     install.date = date
     return install
 
@@ -238,11 +300,14 @@ def test_an_obsid_the_archive_lacks_raises_before_any_claim(archive):
 
 
 def test_a_download_without_its_level2_event_stores_nothing_and_says_why(archive):
-    archive("nicer", OBSID["nicer"], files=["auxil/other.txt"])
-    with pytest.raises(heasarc.HeasarcError, match="NICER level-2 cleaned event"):
-        acquire(OBSID["nicer"], "nicer")
+    """FPMA's 01 cleaned event of another ObsID satisfies the selection's need but is no level-2 event of
+    this one."""
+    obsid = OBSID["nustar"]
+    archive("nustar", obsid, files=["event_cl/nu99999999999A01_cl.evt.gz", *NUSTAR_REST])
+    with pytest.raises(heasarc.HeasarcError, match="NuSTAR level-2 cleaned event"):
+        acquire(obsid, "nustar")
     state, reason, _ = _own_product(archive)
-    assert state == "failed" and "NICER level-2 cleaned event" in reason
+    assert state == "failed" and "NuSTAR level-2 cleaned event" in reason
 
 
 def test_a_download_older_than_the_processing_its_row_names_stores_nothing(archive):
@@ -282,20 +347,57 @@ def test_unregistered_mission_raises():
         acquire("123", "nosuchmission")
 
 
-def test_timeout_threads_to_the_download(archive):
-    """The value acquire is given reaches astroquery's ``timeout`` at download time."""
-    captured = []
-    archive("ixpe", OBSID["ixpe"], downloads=captured)
-    acquire(OBSID["ixpe"], "ixpe", timeout_s=900.0)
-    assert captured and set(captured) == {900.0}
+def test_a_download_outlasting_timeout_s_stores_nothing_and_says_so(archive):
+    """``timeout_s`` bounds the whole download: a link that keeps delivering, too slowly, fails the call."""
+    obsid = OBSID["ixpe"]
+    archive("ixpe", obsid, slow=0.05)  # one byte per 50 ms: the first file alone takes seconds
+    started = time.monotonic()
+    with pytest.raises(heasarc.HeasarcError, match="did not finish within timeout_s=0.5 s"):
+        acquire(obsid, "ixpe", timeout_s=0.5)
+    assert time.monotonic() - started < 3, "the budget is checked as bytes arrive, not only between files"
+    state, reason, _ = _own_product(archive)
+    assert state == "failed" and "timeout_s" in reason
 
 
-def test_timeout_default_in_every_layer():
-    """Omitted, the timeout is 1800 s at every layer, never astroquery's factory 30 s."""
+def test_a_stalled_transfer_fails_at_once_naming_the_file(archive):
+    obsid, rel = OBSID["nicer"], "auxil/ni4690010101.mkf.gz"
+    archive("nicer", obsid, stall=(rel,))
+    with pytest.raises(heasarc.HeasarcError, match=f"download of {rel} stalled: no byte arrived for 300 s"):
+        acquire(obsid, "nicer")
+    assert _own_product(archive)[0] == "failed"
+
+
+def test_every_index_read_and_file_open_waits_at_most_the_stall_bound(archive):
+    """The stall bound, not the call's budget, is the per-read timeout of the folder index and of each file."""
+    bounds = []
+    archive("nustar", OBSID["nustar"], read_timeouts=bounds)
+    acquire(OBSID["nustar"], "nustar", timeout_s=7200.0)
+    assert bounds and set(bounds) == {heasarc.STALL_S} and heasarc.STALL_S == 300.0
+
+
+def test_a_url_is_opened_with_the_stall_bound(monkeypatch, tmp_path):
+    """The real opener: a URL goes to urllib with the stall bound as its socket timeout; a SciServer path
+    is a local file."""
+    asked = []
+    monkeypatch.setattr(heasarc.urllib.request, "urlopen", lambda url, timeout: asked.append((url, timeout)) or 1)
+    assert heasarc._open("https://heasarc.gsfc.nasa.gov/FTP/x", 300.0) == 1
+    assert asked == [("https://heasarc.gsfc.nasa.gov/FTP/x", 300.0)]
+    (tmp_path / "f").write_bytes(b"abc")
+    with heasarc._open(str(tmp_path / "f"), 300.0) as fh:
+        assert fh.read1(10) == b"abc"
+
+
+def test_the_timeouts_fit_the_largest_selection_and_each_other():
+    """The transfer budget (4 h: 10 GiB at 1 MB/s with a quarter to spare) is every layer's default; the
+    call ceiling leaves an hour above it to gunzip and store; the claim's lease outlives the call."""
     import inspect
 
-    for fn in (acquire, heasarc.download_obsid, heasarc.download):
-        assert inspect.signature(fn).parameters["timeout_s"].default == 1800.0, fn.__name__
+    assert heasarc.TIMEOUT_S == 14400.0 and heasarc.TIMEOUT_S >= 10 * 2**30 / 1e6
+    for fn in (acquire, heasarc.download_obsid):
+        assert inspect.signature(fn).parameters["timeout_s"].default == heasarc.TIMEOUT_S, fn.__name__
+    with open(os.path.join(os.path.dirname(heasarc.__file__), "..", "tool_config.yaml")) as fh:
+        ceiling = yaml.safe_load(fh)["call_timeout_s"]["acquire"]
+    assert ceiling == heasarc.TIMEOUT_S + 3600 and LEASE_S > ceiling
 
 
 def _declared_keys() -> set:
@@ -331,7 +433,8 @@ def test_the_manifest_names_the_tool_its_version_and_its_store():
     assert entry["writes"] == ["db"] and entry["algorithm_version"] == ALGORITHM_VERSION
     schema = entry["args_schema"]
     assert schema["properties"]["timeout_s"]["type"] == "number"
-    assert "1800" in schema["properties"]["timeout_s"]["description"]
+    assert "14400" in schema["properties"]["timeout_s"]["description"] and "14400" in schema["description"]
+    assert ALGORITHM_VERSION == "3"
     assert schema["required"] == ["obsid", "mission"]
 
 
@@ -390,7 +493,8 @@ def test_a_decrypted_copy_wins_over_its_encrypted_twin(archive):
 def test_a_mission_profile_is_all_a_mission_needs(archive, monkeypatch):
     obsid = "999"
     monkeypatch.setitem(heasarc.MISSIONS, "ixpe", heasarc.MissionProfile(
-        catalog="newmaster", level2=lambda paths, oid: heasarc._one(paths, oid, "data", "evt.fits", "event")))
+        catalog="newmaster", level2=lambda paths, oid: heasarc._one(paths, oid, "data", "evt.fits", "event"),
+        fetch=("data/*",)))
     archive("ixpe", obsid, files=["data/evt.fits"], tree="data/obs")
     summary = acquire(obsid, "ixpe")
     assert summary["level2_evt"]["key"].endswith("/data/evt.fits")
@@ -428,85 +532,287 @@ def test_each_mission_names_its_level2_event_among_the_files(mission, paths, fou
     assert heasarc.MISSIONS[mission].level2(paths, OBSID[mission]) == found
 
 
-# ── what an IXPE download fetches (user ruling 2026-11-29, "L2 only") ────────
+# ── what each mission's download fetches (user rulings 2026-11-29 "L2 only", 2026-11-30) ─────
 
 
-@pytest.mark.parametrize("host, flat", [(None, False), ("aws", True), ("sciserver", True)],
-                         ids=["heasarc-tar", "s3", "sciserver"])
-def test_an_ixpe_download_fetches_only_what_a_level2_analysis_reads(archive, tmp_path, host, flat):
-    """Of HEASARC's ObsID folder, an IXPE acquire downloads and stores event_l2/, auxil/, the README and
-    the three hk/ attitude files, each by its own link: event_l1/ and the other hk/ files are never
-    requested. Both ways a host lands a file link give the same product."""
-    obsid, requested, listed = OBSID["ixpe"], [], []
-    archive("ixpe", obsid, files=IXPE_ARCHIVE, requested=requested, flat=flat, listed=listed)
-    summary = acquire(obsid, "ixpe", host=host)
+@pytest.mark.parametrize("mission", ["ixpe", "nicer", "nustar"])
+@pytest.mark.parametrize("host", [None, "aws", "sciserver"], ids=["heasarc", "aws", "sciserver"])
+def test_a_download_fetches_only_what_the_missions_analysis_reads(archive, tmp_path, mission, host):
+    """Of the ObsID folder the archive serves (its real file names), acquire streams and stores only the
+    files the mission's analysis reads, each opened once on the host asked for; folders no pattern reaches
+    (IXPE event_l1/, NICER xti/event_uf/ and xti/hk/, NuSTAR event_uf/) are never listed."""
+    obsid = {"ixpe": "01002901", "nicer": "6643010101", "nustar": "30702017002"}[mission]
+    requested, listed = [], []
+    archive(mission, obsid, files=ARCHIVE[mission], requested=requested, listed=listed,
+            tree={"nicer": "data/obs/2023_05"}.get(mission))
+    summary = acquire(obsid, mission, host=host)
 
-    served = [r.format(obsid=obsid) for r in IXPE_ARCHIVE]
-    wanted = sorted(r for r in served if r.startswith(("event_l2/", "auxil/")) or r == "README"
-                    or "_att_" in r or "_all_orb_" in r)
-    assert len(wanted) == 3 + 10 + 1 + 3 + 1
-    base = _url("ixpe", obsid)
-    assert sorted(u[len(base):] for u in requested) == wanted, "one link per wanted file, nothing else"
-    assert sorted(listed) == ["?F=0", "auxil/?F=0", "event_l2/?F=0", "hk/?F=0"], "event_l1/ is never listed"
+    wanted = _wanted(mission, [r.format(obsid=obsid) for r in ARCHIVE[mission]])
+    assert len(wanted) == {"ixpe": 18, "nicer": 11, "nustar": 35}[mission]
+    assert sorted(requested) == [(HOST_ROOT[host], r) for r in wanted], "one open per wanted file, nothing else"
+    never = {"ixpe": ["event_l1/"], "nicer": ["xti/event_uf/", "xti/hk/", "log/"], "nustar": ["event_uf/"]}[mission]
+    assert not [u for u in listed if u.startswith(tuple(never))], listed
     [folder] = storelib.stage_in(summary["record"], tmp_path / "in")
     stored = sorted(str(p.relative_to(folder)) for p in folder.rglob("*") if p.is_file())
-    assert stored == sorted([_plain(r) for r in wanted] + ["recipe.json"])
-    assert summary["files"] == len(wanted)
-    assert summary["level2_evt"]["key"].endswith(f"/event_l2/ixpe{obsid}_det1_evt2_v02.fits")
-    assert (folder / f"hk/ixpe{obsid}_det2_att_v03.fits").read_bytes() == _fits(), "gunzipped at its path"
+    assert stored == sorted([_plain(r) for r in wanted] + ["recipe.json"]) and summary["files"] == len(wanted)
+    level2 = LEVEL2_REL[mission].format(obsid=obsid).replace("_v01", "_v02")
+    assert (folder / _plain(level2)).read_bytes() == _fits(), "gunzipped at its path"
 
 
-@pytest.mark.parametrize("absent", ["_det2_att_", "_det3_evt2_", "_all_orb_"])
-def test_an_ixpe_observation_lacking_a_detectors_file_downloads_nothing(archive, absent):
-    obsid, requested = OBSID["ixpe"], []
-    archive("ixpe", obsid, files=[r for r in IXPE_ARCHIVE if absent not in r], requested=requested)
-    with pytest.raises(heasarc.HeasarcError, match=absent):
-        acquire(obsid, "ixpe")
-    assert requested == []
+@pytest.mark.parametrize("mission, absent", [
+    ("ixpe", "_det2_att_"), ("ixpe", "_det3_evt2_"), ("ixpe", "_all_orb_"),
+    ("nicer", "_0mpu7_cl.evt"), ("nicer", ".mkf"), ("nicer", ".att"),
+    ("nustar", "B01_cl.evt"), ("nustar", "A_oa.fits"), ("nustar", "B_det1.fits"), ("nustar", "_mast.fits"),
+    ("nustar", "_att.fits"), ("nustar", "A_fpm.hk")])
+def test_an_observation_lacking_a_needed_file_downloads_nothing(archive, mission, absent):
+    obsid, requested = OBSID[mission], []
+    archive(mission, obsid, files=[r for r in ARCHIVE[mission] if absent not in r], requested=requested)
+    with pytest.raises(heasarc.HeasarcError, match="nothing is downloaded") as raised:
+        acquire(obsid, mission)
+    assert requested == [] and absent in str(raised.value)
     state, reason, _ = _own_product(archive)
-    assert state == "failed" and absent in reason
+    assert state == "failed" and "holds no file matching" in reason
 
 
-def test_a_listed_file_the_download_does_not_deliver_stores_nothing(archive):
+def test_a_listed_file_the_archive_does_not_deliver_stores_nothing(archive):
     obsid = OBSID["ixpe"]
     archive("ixpe", obsid, files=IXPE_ARCHIVE, lost=("auxil/tape.cat",))
-    with pytest.raises(heasarc.HeasarcError, match="auxil/tape.cat yielded 0 files"):
+    with pytest.raises(heasarc.HeasarcError, match="answered 404 Not Found for auxil/tape.cat"):
         acquire(obsid, "ixpe")
     assert _own_product(archive)[0] == "failed"
 
 
-def test_a_file_landing_twice_in_its_download_stores_nothing(archive):
-    archive("ixpe", OBSID["ixpe"], files=IXPE_ARCHIVE, flat="both")
-    with pytest.raises(heasarc.HeasarcError, match="yielded 2 files of that name"):
-        acquire(OBSID["ixpe"], "ixpe")
+def test_an_answer_shorter_than_its_length_stores_nothing(archive):
+    obsid, rel = OBSID["nustar"], "hk/nu30702017002A_fpm.hk.gz"
+    archive("nustar", obsid, short=(rel,))
+    with pytest.raises(heasarc.HeasarcError, match="ended after"):
+        acquire(obsid, "nustar")
     assert _own_product(archive)[0] == "failed"
 
 
-@pytest.mark.parametrize("mission", ["nicer", "nustar"])
-def test_nicer_and_nustar_store_the_whole_obsid_folder(archive, tmp_path, mission):
-    obsid, requested = OBSID[mission], []
-    served = [LEVEL2_REL[mission], "hk/other.hk.gz", "event_uf/raw.evt.gz", "README"]
-    archive(mission, obsid, files=served, requested=requested)
-    summary = acquire(obsid, mission)
-    assert requested == [_url(mission, obsid)], "one link: the ObsID folder"
-    [folder] = storelib.stage_in(summary["record"], tmp_path / "in")
-    assert sorted(str(p.relative_to(folder)) for p in folder.rglob("*") if p.is_file()) == sorted(
-        [_plain(r.format(obsid=obsid)) for r in served] + ["recipe.json"])
+def test_an_unknown_host_is_refused():
+    with pytest.raises(heasarc.HeasarcError, match="unknown host 'ftp'"):
+        heasarc._source(_url("ixpe", "01002901"), "README", "ftp")
 
 
-@pytest.mark.parametrize("host, flat", [(None, False), ("aws", True), ("sciserver", True)])
-def test_download_obsid_lands_the_selection_at_its_paths_on_every_host(tmp_path, monkeypatch, host, flat):
-    """No store: the engine alone, through astroquery's links table (built in the host's own column)."""
+@pytest.mark.parametrize("host", [None, "aws", "sciserver"])
+def test_download_obsid_lands_the_selection_at_its_paths_on_every_host(tmp_path, monkeypatch, host):
+    """No store: the engine alone, each file at its path, nothing left beside them."""
     obsid, requested = OBSID["ixpe"], []
-    cls, index = _fake("ixpe", obsid, processing_date=61000.0, files=IXPE_ARCHIVE, requested=requested, flat=flat)
-    monkeypatch.setattr(heasarc, "_heasarc", lambda: cls)
+    cls, index, opener = _fake("ixpe", obsid, processing_date=61000.0, files=IXPE_ARCHIVE, requested=requested)
     monkeypatch.setattr(heasarc, "_get", index)
+    monkeypatch.setattr(heasarc, "_open", opener)
     paths = heasarc.download_obsid(cls.locate_data(None), obsid, str(tmp_path), fetch=heasarc.IXPE_FETCH,
                                    need=heasarc.IXPE_NEED, host=host)
-    wanted = sorted(_plain(r.format(obsid=obsid)) for r in IXPE_ARCHIVE
-                    if r.startswith(("event_l2/", "auxil/")) or r == "README" or "_att_" in r or "_all_orb_" in r)
-    assert paths == wanted and len(requested) == len(wanted)
-    assert not (tmp_path / ".download").exists()
+    wanted = _wanted("ixpe", [r.format(obsid=obsid) for r in IXPE_ARCHIVE])
+    assert paths == sorted(_plain(r) for r in wanted) and len(requested) == len(wanted)
+    assert not list(tmp_path.rglob("*.part")) and not list(tmp_path.rglob("*.gz"))
+
+
+class _Zeros:
+    """An answer of ``size`` zero bytes made as they are read: it holds no copy of itself."""
+
+    def __init__(self, size):
+        self.left, self.headers = size, {"Content-Length": str(size)}
+
+    def read1(self, n):
+        n = min(n, self.left, 1 << 20)
+        self.left -= n
+        return bytes(n)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_memory_does_not_grow_with_the_size_of_a_file(tmp_path, monkeypatch):
+    """A 200 MB file and a gzip file unpacking to 200 MB pass through at most a few blocks of memory
+    (tracemalloc's peak stays under 32 MB): each is streamed to disk and gunzipped block by block."""
+    size = 200 * 2**20
+    with gzip.open(tmp_path / "z.gz", "wb") as fh:  # 200 MB of zeros gzip to ~200 kB, written in blocks
+        for _ in range(200):
+            fh.write(bytes(2**20))
+    packed = (tmp_path / "z.gz").read_bytes()
+    served = ["data/big.evt", "data/big.fits.gz"]
+    url = "https://heasarc.gsfc.nasa.gov/FTP/nicer/data/obs/2022_02//0000000001/"
+    monkeypatch.setattr(heasarc, "_get", lambda u, t, d=None: _index(url, served, u))
+    monkeypatch.setattr(heasarc, "_open", lambda source, stall_s, start=0: _Zeros(size) if source.endswith(".evt")
+                        else _Answer(packed))
+    out = tmp_path / "out"
+    tracemalloc.start()
+    try:
+        paths = heasarc.download_obsid({"access_url": [url]}, "0000000001", str(out), fetch=("data/*",))
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert paths == ["data/big.evt", "data/big.fits"]
+    assert (out / "data/big.evt").stat().st_size == size and (out / "data/big.fits").stat().st_size == size
+    assert peak < 32 * 2**20, f"peak {peak / 2**20:.0f} MB"
+
+
+# ── the real transfer path against a local HTTP server (no fake opener) ──────────────────────
+
+#: What the local server answers, by path below its ObsID folder: (status line and headers, body chunks,
+#: seconds to wait before each chunk). ``index`` lists ``data/``.
+_GOOD = gzip.compress(_fits())
+
+
+def _raw_answers(files):
+    index = _index("", [f"data/{f}" for f in files], "data/?F=0").encode()
+    top = _index("", [f"data/{f}" for f in files], "/?F=0").encode()
+    def ok(body, **headers):
+        head = "HTTP/1.1 200 OK\r\nConnection: close\r\n" + "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+        return head + "\r\n", [body], 0.0
+    first = {
+        "data/short.fits.gz": ok(_GOOD[:20], **{"Content-Length": len(_GOOD)}),
+        "data/stall.fits.gz": ("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % len(_GOOD),
+                               [_GOOD[:10], _GOOD[10:]], 5.0),
+        "data/cutchunk.fits.gz": ("HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n",
+                                  [b"%x\r\n" % len(_GOOD) + _GOOD[:10]], 0.0),
+    }
+
+    def again(request, path):
+        """The first answer to a plain request; a range request gets a 206 answer failing the same way."""
+        asked = [l.split("=", 1)[1] for l in request.split("\r\n") if l.lower().startswith("range:")]
+        if not asked:
+            return first[path]
+        start = int(asked[0].rstrip("-"))
+        rest, total = _GOOD[start:], len(_GOOD)
+        head = f"HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Range: bytes {start}-{total - 1}/{total}\r\n"
+        if path.endswith("short.fits.gz"):
+            return head + f"Content-Length: {len(rest)}\r\n\r\n", [rest[:3]], 0.0
+        if path.endswith("stall.fits.gz"):
+            return head + f"Content-Length: {len(rest)}\r\n\r\n", [rest[:2], rest[2:]], 5.0
+        return head + "Transfer-Encoding: chunked\r\n\r\n", [b"%x\r\n" % len(rest) + rest[:3]], 0.0
+
+    return {
+        **{path: lambda request, path=path: again(request, path) for path in first},
+        "?F=0": ok(top, **{"Content-Length": len(top)}),
+        "data/?F=0": ok(index, **{"Content-Length": len(index)}),
+        "data/good.fits.gz": ok(_GOOD, **{"Content-Length": len(_GOOD)}),
+        "data/nolength.fits": ok(b"x" * 10),
+        "data/html.fits.gz": ok(b"<html>moved</html>", **{"Content-Length": 18}),
+        # cut after 10 bytes; a range request gets the rest (or, for droptwice, is cut again; norange
+        # ignores the range and answers the whole file)
+        **{f"data/{name}.fits.gz": lambda request, name=name: _ranged(request, name) for name in
+           ("drop", "droptwice", "norange")},
+    }
+
+
+def _ranged(request: str, name: str):
+    """The local server's answer for a file cut after 10 bytes of the first answer (see ``_raw_answers``)."""
+    total = len(_GOOD)
+    asked = [l.split("=", 1)[1] for l in request.split("\r\n") if l.lower().startswith("range:")]
+    if not asked or name == "norange":
+        return (f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {total}\r\n\r\n",
+                [_GOOD if asked else _GOOD[:10]], 0.0)
+    start = int(asked[0].rstrip("-"))
+    body = _GOOD[start:]
+    head = (f"HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Length: {len(body)}\r\n"
+            f"Content-Range: bytes {start}-{total - 1}/{total}\r\n\r\n")
+    return head, [body[:5] if name == "droptwice" else body], 0.0
+
+
+@pytest.fixture
+def local_archive(monkeypatch):
+    """A local HTTP server standing for HEASARC's: ``serve(files, slow_index=0)`` -> the ObsID folder's
+    link; the engine's real opener (urllib) reads it through the ``heasarc`` host's root."""
+    import socket
+    import threading
+
+    servers, requests = [], []
+
+    def serve(files, slow_index=0.0):
+        answers = _raw_answers(files)
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(8)
+        port = listener.getsockname()[1]
+        prefix = "/FTP/nicer/data/obs/x/0000000001/"
+
+        def answer(conn):
+            with conn, contextlib.suppress(OSError):  # the client may hang up first (a refused answer)
+                request = conn.recv(65536).decode()
+                path = request.split(" ")[1].replace("//", "/")
+                found = answers[path[len(prefix):]]
+                requests.append(request)
+                head, chunks, wait = found(request) if callable(found) else found
+                conn.sendall(head.encode())
+                for k, chunk in enumerate(chunks):
+                    if slow_index and "?F=0" in path:
+                        for byte in chunk:
+                            time.sleep(slow_index)
+                            conn.sendall(bytes([byte]))
+                        continue
+                    if k:
+                        time.sleep(wait)
+                    conn.sendall(chunk)
+
+        def loop():
+            while True:
+                try:
+                    conn, _ = listener.accept()
+                except OSError:
+                    return
+                threading.Thread(target=answer, args=(conn,), daemon=True).start()
+
+        threading.Thread(target=loop, daemon=True).start()
+        servers.append(listener)
+        monkeypatch.setitem(heasarc._HOSTS, "heasarc", f"http://127.0.0.1:{port}/FTP/")
+        return f"http://127.0.0.1:{port}/FTP/nicer/data/obs/x//0000000001/"
+
+    serve.requests = requests
+    yield serve
+    for listener in servers:
+        listener.close()
+
+
+@pytest.mark.parametrize("name, error", [
+    ("short.fits.gz", "ended after 3 of its"), ("nolength.fits", "states no length"),
+    ("stall.fits.gz", "stalled: no byte arrived for 1 s"), ("cutchunk.fits.gz", "broke off"),
+    ("html.fits.gz", "html.fits.gz could not be gunzipped")])
+def test_the_real_transfer_refuses_a_cut_stalled_or_wrong_answer(local_archive, tmp_path, name, error):
+    url = local_archive(["good.fits.gz", name])
+    with pytest.raises(heasarc.HeasarcError, match=error):
+        heasarc.download_obsid({"access_url": [url]}, "0000000001", str(tmp_path), fetch=("data/*",), stall_s=1.0)
+
+
+def test_a_file_cut_mid_transfer_is_resumed_once_from_the_bytes_written(local_archive, tmp_path):
+    url = local_archive(["drop.fits.gz"])
+    assert heasarc.download_obsid({"access_url": [url]}, "0000000001", str(tmp_path), fetch=("data/*",),
+                                  stall_s=5.0) == ["data/drop.fits"]
+    assert (tmp_path / "data/drop.fits").read_bytes() == _fits()
+    asked = [r for r in local_archive.requests if "drop.fits.gz" in r]
+    assert len(asked) == 2 and "Range: bytes=10-" in asked[1] and "Range" not in asked[0]
+
+
+@pytest.mark.parametrize("name, error", [("droptwice", "ended after 5 of its"),
+                                         ("norange", "asked to resume from byte 10, the archive answered 200")])
+def test_a_second_cut_or_a_refused_range_stores_nothing(local_archive, tmp_path, name, error):
+    url = local_archive([f"{name}.fits.gz"])
+    with pytest.raises(heasarc.HeasarcError, match=error):
+        heasarc.download_obsid({"access_url": [url]}, "0000000001", str(tmp_path), fetch=("data/*",), stall_s=5.0)
+    assert len([r for r in local_archive.requests if name in r]) == 2
+
+
+def test_the_real_transfer_stores_a_whole_answer(local_archive, tmp_path):
+    url = local_archive(["good.fits.gz"])
+    assert heasarc.download_obsid({"access_url": [url]}, "0000000001", str(tmp_path), fetch=("data/*",),
+                                  stall_s=5.0) == ["data/good.fits"]
+    assert (tmp_path / "data/good.fits").read_bytes() == _fits()
+
+
+def test_a_slow_folder_index_is_bounded_by_timeout_s(local_archive, tmp_path):
+    """The listing is part of the download's budget: an index page trickling one byte per 20 ms (each
+    read well inside the stall bound) fails once ``timeout_s`` has passed."""
+    url = local_archive(["good.fits.gz"], slow_index=0.02)
+    started = time.monotonic()
+    with pytest.raises(heasarc.HeasarcError, match="did not finish within timeout_s=1 s"):
+        heasarc.download_obsid({"access_url": [url]}, "0000000001", str(tmp_path), fetch=("data/*",),
+                               timeout_s=1.0, stall_s=5.0)
+    assert time.monotonic() - started < 3
 
 
 def test_a_pattern_matches_segment_by_segment():
@@ -545,7 +851,7 @@ def test_the_folder_index_is_read_as_heasarc_serves_it(monkeypatch):
 </body></html>
 """
     asked = []
-    monkeypatch.setattr(heasarc, "_get", lambda url, timeout_s: asked.append(url) or page)
+    monkeypatch.setattr(heasarc, "_get", lambda url, timeout_s, deadline=None: asked.append(url) or page)
     url = "https://heasarc.gsfc.nasa.gov/FTP/ixpe/data/obs/01//01002901/"
     assert heasarc.list_folder(url) == (["README"], ["auxil", "event_l1", "event_l2", "hk"])
     assert asked == [url + "?F=0"]
@@ -563,3 +869,42 @@ def test_live_the_ixpe_selection_of_01002901_holds_what_a_level2_analysis_reads(
         "hk/ixpe01002901_all_orb_v03.fits.gz", *(f"hk/ixpe01002901_det{n}_att_v03.fits.gz" for n in (1, 2, 3))]
     assert "auxil/tape.cat" in rels and not any(r.startswith("event_l1/") for r in rels)
     assert all(any(heasarc.matches(r, p) for r in rels) for p in heasarc.IXPE_NEED)
+
+
+@pytest.mark.live
+def test_live_the_nicer_selection_of_6643010101_holds_what_nicerl3_reads():
+    """The archive's own folder index (listing only): the cleaned and ufa events, the auxil/ files and the
+    archive's xti/products/; nothing from xti/event_uf/, xti/hk/ or log/."""
+    url = "https://heasarc.gsfc.nasa.gov/FTP/nicer/data/obs/2023_05//6643010101/"
+    rels = heasarc.select(url, heasarc.NICER_FETCH, timeout_s=60)
+    assert [r for r in rels if r.startswith("xti/event_cl/")] == [
+        f"xti/event_cl/ni6643010101_0mpu7_{k}.evt.gz" for k in ("cl", "ufa")]
+    assert {"auxil/ni6643010101.att.gz", "auxil/ni6643010101.mkf.gz", "auxil/ni6643010101.orb.gz"} <= set(rels)
+    assert "xti/products/ni6643010101mpu7_sr.pha.gz" in rels
+    assert not any(r.startswith(("xti/event_uf/", "xti/hk/", "log/")) for r in rels)
+    assert all(any(heasarc.matches(r, p) for r in rels) for p in heasarc.NICER_NEED)
+
+
+@pytest.mark.live
+def test_live_the_nustar_selection_of_30702017002_holds_what_nuproducts_reads():
+    """The archive's own folder index (listing only): event_cl/, auxil/ and the FPM and OBEB housekeeping;
+    nothing from event_uf/ and no other hk/ file."""
+    url = "https://heasarc.gsfc.nasa.gov/FTP/nustar/data/obs/07/3//30702017002/"
+    rels = heasarc.select(url, heasarc.NUSTAR_FETCH, timeout_s=60)
+    assert [r for r in rels if r.startswith("hk/")] == [
+        "hk/nu30702017002A_fpm.hk.gz", "hk/nu30702017002B_fpm.hk.gz", "hk/nu30702017002_obeb.hk.gz"]
+    assert {"event_cl/nu30702017002A01_cl.evt.gz", "event_cl/nu30702017002B01_cl.evt.gz",
+            "auxil/nu30702017002_att.fits.gz", "auxil/nu30702017002_orb.fits.gz"} <= set(rels)
+    assert not any(r.startswith("event_uf/") or "/" not in r for r in rels)
+    assert all(any(heasarc.matches(r, p) for r in rels) for p in heasarc.NUSTAR_NEED)
+
+
+@pytest.mark.live
+@pytest.mark.parametrize("host", ["heasarc", "aws"])
+def test_live_a_small_file_streams_whole_from_each_host(tmp_path, host):
+    """NICER 4690010101's orbit file (8.9 kB) through the real opener: the same bytes on HEASARC's HTTPS
+    archive and its S3 copy, its Content-Length met."""
+    url = "https://heasarc.gsfc.nasa.gov/FTP/nicer/data/obs/2022_02//4690010101/"
+    source = heasarc._source(url, "auxil/ni4690010101.orb.gz", host)
+    n = heasarc._stream(source, str(tmp_path / "orb.gz"), stall_s=60, deadline=time.monotonic() + 120)
+    assert n == 8889 and gzip.decompress((tmp_path / "orb.gz").read_bytes())[:6] == b"SIMPLE"

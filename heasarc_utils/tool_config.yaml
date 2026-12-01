@@ -5,8 +5,9 @@
 # Maximum wall-clock runtime (seconds) allowed per tool, keyed by the tool's short name.
 # Set it above the tool's own graceful timeout (e.g. acquire's timeout_s) so the tool can
 # finish or fail cleanly on its own first; large data transfers need a high ceiling.
+# acquire: its own transfer budget (timeout_s, 4 h by default) plus an hour to gunzip and store.
 call_timeout_s:
-  acquire: 21600
+  acquire: 18000
 
 # The software environment the package's tools run in (envs/archive/: astroquery, boto3, psycopg).
 env: archive
