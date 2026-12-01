@@ -117,3 +117,38 @@ def test_load_data_refuses_records_it_cannot_match_to_the_epoch(tmp_path, record
 
     with pytest.raises(ValueError, match=said):
         xspec_help.load_data({"IXPE": ["01002901"], "STATE": "test"}, ixpe=records, staged=str(tmp_path))
+
+
+def _background_file(path: Path, **keys: str) -> str:
+    """A background spectrum whose SPECTRUM header holds ``keys``."""
+    from astropy.io import fits
+
+    spectrum = fits.BinTableHDU.from_columns([fits.Column(name="CHANNEL", format="J", array=[0, 1])],
+                                             name="SPECTRUM")
+    for key, value in keys.items():
+        spectrum.header[key] = value
+    fits.HDUList([fits.PrimaryHDU(), spectrum]).writeto(path)
+    return str(path)
+
+
+def test_a_static_background_loads_only_when_scorpeon_made_it(tmp_path):
+    scorpeon = _background_file(tmp_path / "scorpeon.pha", FKSRC098="niscorpv22_sky + niscorpv22_swcx",
+                                FKSRC099="niscorpv22_nxb + niscorpv22_noise")
+    NICER.check_scorpeon_file(scorpeon)
+    other = _background_file(tmp_path / "other.pha", HDUCLAS2="BKG")
+    with pytest.raises(ValueError, match="is no SCORPEON background spectrum: its header names no FKSRC keyword"):
+        NICER.check_scorpeon_file(other)
+    fake = _background_file(tmp_path / "fake.pha", FKSRC001="powerlaw")
+    with pytest.raises(ValueError, match="FKSRC001='powerlaw'"):
+        NICER.check_scorpeon_file(fake)
+
+
+@pytest.mark.parametrize("erange", [[0.1, 10.0], [1.0, 16.0], [5.0, 2.0]])
+def test_load_data_refuses_a_nicer_range_beyond_the_channels_nicerl3_spect_marks_good(tmp_path, erange):
+    from xspec_utils.lib import xspec_help
+
+    record = {"store": "db", "bucket": "nicer", "key": "spect/6643010101/abcd1234/recipe.json", "version_id": "v"}
+    with pytest.raises(ValueError, match="nicer_erange: notice a range within 0.22-15.01 keV"):
+        xspec_help.load_data({"NICER": ["6643010101"], "STATE": "test"}, nicer=[record], nicer_erange=erange,
+                             staged=str(tmp_path))
+    assert not any(tmp_path.iterdir()), "refused before staging"

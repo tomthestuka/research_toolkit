@@ -1,6 +1,7 @@
 import contextlib
 import io
 import os
+import tempfile
 import numpy as np
 import matplotlib.pyplot as plt
 from astropy.io import fits
@@ -78,7 +79,7 @@ def load_data(
     nicer: dict | list | None = None,
     nustar: dict | list | None = None,
     ixpe_erange: list[float] = [2.0, 8.0],
-    nicer_erange: list[float] = [1.0, 10.0],
+    nicer_erange: list[float] = [0.22, 15.0],
     nustar_erange: list[float] = [4.0, 50.0],
     nustar_use_bkg: bool = False,
     clear_existing: bool = True,
@@ -119,9 +120,15 @@ def load_data(
         PHA1 files per detector unit (found by ``red_ixpe.spectra`` anywhere
         in the product), one record per ObsID in *epoch* order.  Required when ``'IXPE'`` is in *epoch*.
     nicer : dict or list or None
-        The record(s) of the product(s) holding each NICER ObsID's reduced
-        spectrum, background, RMF and ARF (``xti/event_cl/``), in *epoch* order.
-        Required when ``'NICER'`` is in *epoch*.
+        The record(s) of the product(s) holding each NICER ObsID's spectrum,
+        responses and background, in *epoch* order: ``nicer_spect``'s product
+        (``nicerl3-spect``'s outputs in ``xti/event_cl/``, the SCORPEON model
+        script) or an archive download whose ``xti/products/`` holds the
+        archive's own (a static SCORPEON background file); ``NICER.products``
+        finds them.  The SCORPEON model attaches by :func:`load_scorpeon`, the
+        spectrum fits with cstat, and :func:`freeze_scorpeon_low_energy` applies
+        the thread's freezes; a static file must be a SCORPEON one
+        (``NICER.check_scorpeon_file``).  Required when ``'NICER'`` is in *epoch*.
     nustar : dict or list or None
         The record(s) of the product(s) holding each NuSTAR ObsID's grouped
         spectra, backgrounds, RMFs and ARFs (``products/``), in *epoch* order.
@@ -129,7 +136,10 @@ def load_data(
     ixpe_erange : list[float]
         [lo, hi] energy range in keV to *notice* for IXPE (default 2–8 keV).
     nicer_erange : list[float]
-        [lo, hi] energy range in keV to *notice* for NICER (default 1–10 keV).
+        [lo, hi] energy range in keV to *notice* for NICER (default 0.22–15
+        keV, the NICER thread's recommended range, all the channels
+        ``nicerl3-spect`` marks good); a range outside ``NICER.BAND``
+        (0.22–15.01 keV) raises :class:`ValueError`.
     nustar_erange : list[float]
         [lo, hi] energy range in keV to *notice* for NuSTAR (default 4–50 keV).
         The three defaults equal the manifest's declared defaults (a test reads both), so a call
@@ -146,7 +156,8 @@ def load_data(
         If True, print file paths and per-instrument loading summaries.
     staged : str or None
         The folder records are staged into (``storelib.stage_in``); default
-        ``staged/`` in the working folder.  NICER and NuSTAR copies are
+        a new temporary folder (``load_data-staged-*``), kept for the session,
+        whose files XSPEC and the mark read.  NICER and NuSTAR copies are
         writable: their spectra's ``XFLT0001`` keyword is set in the copy.
 
     Returns
@@ -184,7 +195,12 @@ def load_data(
     import NICER as _NICER
     import NuSTAR as _NuSTAR
 
-    staged = staged or os.path.join(os.getcwd(), 'staged')
+    if 'NICER' in epoch:
+        lo, hi = nicer_erange
+        if not _NICER.BAND[0] <= lo < hi <= _NICER.BAND[1]:
+            raise ValueError(f'nicer_erange: notice a range within {_NICER.BAND[0]}-{_NICER.BAND[1]} keV, the '
+                             f'channels nicerl3-spect marks good (its noticerange 22:1500); got {nicer_erange}')
+    staged = staged or tempfile.mkdtemp(prefix='load_data-staged-')
     folders = {inst: _staged_folders(inst, epoch.get(inst) or [], records, staged, read_only=(inst == 'IXPE'))
                for inst, records in (('IXPE', ixpe), ('NICER', nicer), ('NuSTAR', nustar)) if inst in epoch}
 
@@ -253,9 +269,15 @@ def load_data(
                 AllData(spec_index).response = found['rmf']
                 AllData(spec_index).response.arf = found['arf']
                 if bkg_file:
+                    _NICER.check_scorpeon_file(bkg_file)
                     AllData(spec_index).background = bkg_file
                 else:
                     load_scorpeon(found['background']['script'], spec_index, obs)
+                    # The thread: "Use the Poisson statistics ("cstat" or "pgstat") during fitting"; cstat
+                    # for this spectrum alone (pgstat needs a background spectrum; IXPE's Q and U keep chi).
+                    Fit.statMethod = f'cstat {spec_index}'
+                    print(f'NICER {obs}: spectrum {spec_index} fits with cstat (Poisson), as the NICER '
+                          'thread advises for a SCORPEON background model')
                 AllData(spec_index).ignore(
                     f'**-{nicer_erange[0]} {nicer_erange[1]}-**')
                 if not bkg_file:
@@ -451,8 +473,11 @@ def _models(dg: int) -> list:
             continue
         try:
             out.append((AllModels(dg, name), f'{name}:'))
-        except Exception:  # the group holds no spectrum with a response for this source
-            continue
+        except Exception as exc:
+            # XSPEC keeps a named model only for the groups holding a spectrum with a response for its
+            # source (a SCORPEON model: its NICER spectrum's group alone).
+            if 'No model object exists' not in str(exc):
+                raise
     return out
 
 
@@ -743,7 +768,7 @@ def group_pha(pha, member, outfile, e_edges, staged=None):
     *pha* is a product's record (``{store, bucket, key, version_id}``, its key
     ending in ``recipe.json``) as the data catalog lists it; the product is
     staged below *staged* (default ``group_pha_staged/`` in the working folder,
-    apart from :func:`load_data`'s ``staged/``, whose NICER and NuSTAR copies
+    apart from :func:`load_data`'s staged copies, whose NICER and NuSTAR copies
     it edits; the store's ``storelib.stage_in``, every file checked against
     its recorded hash, read-only) and *member*, the file's path inside the product (e.g.
     ``event_l2/<name>_src_pha1q.fits``, one of the files its ``recipe.json``

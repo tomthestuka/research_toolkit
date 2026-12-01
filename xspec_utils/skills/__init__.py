@@ -51,14 +51,14 @@ TOOL_MANIFEST: dict = {
             "paths (arf/rmf are loaded explicitly) — ignore them. For bright sources like "
             "Cyg X-1, NuSTAR background is None by default (nustar_use_bkg) — not an error or missing "
             "data. NICER's background is the NICER team's SCORPEON model when the product is "
-            "nicer_spect's: two background models of their own (XSPEC sources 98 and 99, named 'nxb' and "
-            "'sky') attached to each NICER spectrum with their a priori values and ranges, fitted with the "
-            "source model, which stays source 1; with nicer_erange starting at or above 0.5 keV the "
-            "parameters the NICER thread names are frozen (noise norm, lhb_em, gal_nh; at or above 1 keV "
-            "also halo_em), named in a printed line. Fit a spectrum with a SCORPEON background with "
-            "Poisson statistics (cstat or pgstat), as the NICER thread advises. A product of an archive "
-            "download carries the archive's own spectrum and static SCORPEON background file "
-            "(xti/products/), loaded as a background spectrum. "
+            "nicer_spect's: two background models of their own (XSPEC source 98 'sky', the X-ray sky, and "
+            "source 99 'nxb', the non-X-ray background and noise peak) attached to each NICER spectrum with their a priori values and ranges, fitted with the "
+            "source model, which stays source 1; that spectrum fits with cstat (Poisson statistics, as the "
+            "NICER thread advises), named in a printed line; with nicer_erange starting at or above 0.5 "
+            "keV the parameters the NICER thread names are frozen (noise norm, lhb_em, gal_nh; at or "
+            "above 1 keV also halo_em), named in a printed line. A product of an archive download "
+            "carries the archive's own spectrum and static SCORPEON background file (xti/products/), "
+            "loaded as a background spectrum. "
             "IXPE responses are read from the installed ixpeobssim's CALDB, at the path the "
             "spectrum's header names inside its ixpeobssim CALDB; each file read in place of the "
             "header's is named in a 'Response:' line. The spectra come from the data store: pass, for "
@@ -119,8 +119,14 @@ TOOL_MANIFEST: dict = {
                     "kind": "parameter",
                     "type": "array",
                     "items": {"type": "number"},
-                    "description": "[lo, hi] energy range in keV noticed for each NICER spectrum. Default [1, 10].",
-                    "default": [1.0, 10.0],
+                    "description": (
+                        "[lo, hi] energy range in keV noticed for each NICER spectrum, within 0.22-15.01 "
+                        "keV. Default [0.22, 15], the NICER thread's recommended range for a SCORPEON "
+                        "background: the background components differ across it. Narrow it for a spectrum "
+                        "whose low energies are dominated by systematics (e.g. a highly absorbed source); "
+                        "the thread's freezes then apply."
+                    ),
+                    "default": [0.22, 15.0],
                 },
                 "nustar_erange": {
                     "kind": "parameter",
@@ -532,10 +538,10 @@ TOOL_MANIFEST: dict = {
                 "at once ('made': false).\n"
                 "FAILS loudly, storing nothing, when the record names no NICER archive download, the "
                 "download lacks its cleaned event or filter file, or nicerl3-spect fails (its exit "
-                "status and output are in the error; status 218 means the observation holds no good "
-                "exposure). An observation processed by an old NICER pipeline whose cleaned events lack "
-                "the detector-selection extension fails at the ARF step: reprocess such data with nicerl2 "
-                "first (a step outside this tool)."
+                "status and output are in the error; status 218 means it made no usable spectrum or "
+                "response, e.g. no good exposure). An observation processed by an old NICER pipeline whose "
+                "cleaned events lack the detector-selection extension fails at the ARF step: reprocess "
+                "such data with nicerl2 first (a step outside this tool)."
             ),
             "properties": {
                 "raw": {
@@ -550,7 +556,7 @@ TOOL_MANIFEST: dict = {
         },
         "returns": {
             "$stdout": "log",
-            "/obsid": {"role": "echo", "of": "raw"},
+            "/obsid": "measured",
             "/record": "measured",
             "/made": "measured",
             "/files": "measured",

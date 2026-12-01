@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -52,6 +51,25 @@ SETTINGS = {"bkgmodeltype": "scorpeon", "bkgformat": "script", "outlang": "pytho
 BATCH = {"HEADASNOQUERY": "", "HEADASPROMPT": "/dev/null"}
 #: How long one ``nicerl3-spect`` run may take (seconds), below the tool's call timeout (tool_config.yaml).
 SPECT_TIMEOUT_S = 3000
+
+
+#: The energies (keV) of the channels ``nicerl3-spect`` marks good: its default ``noticerange`` 22:1500
+#: (0.22-15.01 keV); every other channel has QUALITY bad (help ``nicerl3-spect``, "Valid Energy Range").
+BAND = (0.22, 15.01)
+
+
+def check_scorpeon_file(path: str) -> None:
+    """Raise :class:`ValueError` unless the static background spectrum at *path* is a SCORPEON one: XSPEC's
+    ``fakeit`` of the SCORPEON models, whose header names them (``FKSRC<nnn>`` = ``niscorpv<NN>_...``, as
+    the archive's ``nicerl3-spect`` products of 6643010101 carry); the message names what it holds."""
+    from astropy.io import fits
+
+    header = fits.getheader(path, 'SPECTRUM')
+    models = {k: str(v) for k, v in header.items() if k.startswith('FKSRC')}
+    if not any('niscorp' in v for v in models.values()):
+        held = ', '.join(f'{k}={v!r}' for k, v in models.items()) or 'no FKSRC keyword (no fakeit of a model)'
+        raise ValueError(f'{path} is no SCORPEON background spectrum: its header names {held}; NICER\'s '
+                         'background here is SCORPEON (nicer_spect makes its model)')
 
 
 def names(obs: str) -> dict:
@@ -130,14 +148,16 @@ def _versions() -> dict:
     return {"heasoft": heasoft, "nicer_caldb_index_sha256": hashlib.sha256(index.read_bytes()).hexdigest()}
 
 
-def nicer_spect(raw: dict, staged: str | None = None) -> dict:
+def nicer_spect(raw: dict) -> dict:
     """Make the NICER team's standard spectral products of a stored NICER observation with the SCORPEON
     background model, and store them.
 
     ``raw`` is the record of the observation's archive download (``heasarc_utils.acquire``'s
-    ``record``; its ObsID is the one its cleaned events name, :func:`observation`). Its cleaned event file ``xti/event_cl/ni<obsid>_0mpu7_cl.evt`` and filter file
-    ``auxil/ni<obsid>.mkf`` are staged (``storelib.stage_in``, each checked against its recorded hash),
-    and ``nicerl3-spect <obsid>`` runs as the SCORPEON threads run it, from the folder holding the ObsID
+    ``record``; its ObsID is the one its cleaned events name, :func:`observation`). The download is
+    staged into a temporary folder (``storelib.stage_in``, each file checked against its recorded hash;
+    the folder is removed afterwards), its cleaned event file ``xti/event_cl/ni<obsid>_0mpu7_cl.evt``
+    and filter file ``auxil/ni<obsid>.mkf`` are linked into the production's ObsID folder, and
+    ``nicerl3-spect <obsid>`` runs as the SCORPEON threads run it, from the folder holding the ObsID
     folder (https://heasarc.gsfc.nasa.gov/docs/nicer/analysis_threads/scorpeon-xspec/), with
     :data:`SETTINGS` and every other parameter at its default. Its outputs (spectrum, responses, sky ARF,
     background RMF, the SCORPEON background model script and the load script) are stored as
@@ -149,10 +169,11 @@ def nicer_spect(raw: dict, staged: str | None = None) -> dict:
 
     Returns ``{"obsid", "record", "made", "files", "stdout", "exit_code"}``: ``record`` the product's
     record (pass it to ``load_data`` as ``nicer``), ``made`` false when the store already held it,
-    ``files`` the product's file names, ``stdout`` ``nicerl3-spect``'s own output (or a line saying the
-    product was reused). Raises :class:`ValueError` for a record that names no NICER download, and
-    :class:`RuntimeError` naming ``nicerl3-spect``'s exit status and output when it fails (an
-    observation with no good exposure ends with status 218); nothing is stored then.
+    ``files`` the product's file names, ``stdout`` ``nicerl3-spect``'s own output (none when the product
+    was reused) and a last line naming the product's record. Raises :class:`ValueError` for a record that
+    names no NICER download, and :class:`RuntimeError` naming ``nicerl3-spect``'s exit status and output
+    when it fails (status 218: it made no usable spectrum or response, e.g. no good exposure); nothing is
+    stored then.
     """
     import storelib
 
@@ -162,20 +183,21 @@ def nicer_spect(raw: dict, staged: str | None = None) -> dict:
     log = []
 
     def make(work: Path):
-        folder = storelib.stage_in(record, staged or os.path.join(os.getcwd(), "nicer_spect_staged"))[0]
-        for rel in (f"xti/event_cl/ni{obs}_0mpu7_cl.evt", f"auxil/ni{obs}.mkf"):
-            if not (folder / rel).is_file():
-                raise ValueError(f"NICER {obs}: the download {record['key']} holds no {rel}")
-            (work / rel).parent.mkdir(parents=True, exist_ok=True)
-            (work / rel).symlink_to(folder / rel)   # links are not stored (storelib.produce)
-        run_dir = Path(tempfile.mkdtemp(dir=os.getcwd(), prefix="nicer_spect-"))
-        try:
+        # Scratch in the temporary area (the staged download, the folder nicerl3-spect runs from); only
+        # nicerl3-spect's outputs lie in ``work``, which storelib stores and removes.
+        with tempfile.TemporaryDirectory(prefix="nicer_spect-") as scratch:
+            folder = storelib.stage_in(record, Path(scratch) / "staged")[0]
+            for rel in (f"xti/event_cl/ni{obs}_0mpu7_cl.evt", f"auxil/ni{obs}.mkf"):
+                if not (folder / rel).is_file():
+                    raise ValueError(f"NICER {obs}: the download {record['key']} holds no {rel}")
+                (work / rel).parent.mkdir(parents=True, exist_ok=True)
+                (work / rel).symlink_to(folder / rel)   # links are not stored (storelib.produce)
+            run_dir = Path(scratch) / "run"
+            run_dir.mkdir()
             (run_dir / obs).symlink_to(work, target_is_directory=True)
             args = ["nicerl3-spect", obs, *(f"{k}={v}" for k, v in SETTINGS.items()), "clobber=YES"]
             done = subprocess.run(args, cwd=run_dir, capture_output=True, text=True, timeout=SPECT_TIMEOUT_S,
                                   env={**os.environ, **BATCH})
-        finally:
-            shutil.rmtree(run_dir, ignore_errors=True)
         log.append(done.stdout + done.stderr)
         if done.returncode != 0:
             raise RuntimeError(f"nicerl3-spect {obs} ended with status {done.returncode}:\n"
@@ -187,6 +209,8 @@ def nicer_spect(raw: dict, staged: str | None = None) -> dict:
                            settings=settings, inputs=[record], make=make)
     prefix = storelib.product_folder(out["record"]) + "/"
     files = sorted(o["key"][len(prefix):] for o in out["objects"] if o["key"] != out["record"]["key"])
-    return {"obsid": obs, "record": out["record"], "made": out["status"] == "stored", "files": files,
-            "stdout": log[0] if log else f"The store already held this product: {out['record']['key']}",
-            "exit_code": 0}
+    r = out["record"]
+    stored = (f"{'Stored' if out['status'] == 'stored' else 'The store already held'} the product "
+              f"{r['store']}/{r['bucket']}/{r['key']} version {r['version_id']}, {len(files)} files.")
+    return {"obsid": obs, "record": r, "made": out["status"] == "stored", "files": files,
+            "stdout": "\n".join([*log, stored]), "exit_code": 0}

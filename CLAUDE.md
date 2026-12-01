@@ -160,7 +160,8 @@ products and moves "current". The toolkit's side:
 - **Layout** (`storelib/README.md`): `<bucket>/<kind>/<subject>/<short hash>[.<generation>]/<file>` plus
   a `recipe.json` written last. Here bucket = the mission as HEASARC names it (`ixpe`, `nicer`,
   `nustar`), subject = the ObsID, kind = `raw` (an archive download, laid out as HEASARC's ObsID
-  folder) or `pha` (IXPE Stokes spectra); the root `README.md` is the briefing.
+  folder), `pha` (IXPE Stokes spectra) or `spect` (NICER spectral products with the SCORPEON background
+  model, `xspec_utils.nicer_spect`); the root `README.md` is the briefing.
 - **A product is made once per recipe** — tool (manifest key), `algorithm_version` (manifest; bump it
   when what the tool stores changes), settings, input records — through `storelib.produce`: claim,
   create-only uploads with five metadata entries, `recipe.json`, commit (or fail with the reason). A
@@ -335,3 +336,6 @@ envs/<id>/
 - 2026-11-29 — `envs/xspec/` re-locked for HEASoft 6.37.1's PyXspec (Python 3.14.7, numpy 2.5.5,
   astropy 8.0.3, scipy 1.18.1, matplotlib 3.11.2, `ixpeobssim` 33.2.1 by pip), solved with
   `env_build.solve` and pinned with `pin_wheels`; the 6.34 machine is retired.
+- 2026-11-30 — §6: kind `spect` (NICER spectral products with the SCORPEON background model, made by
+  `xspec_utils.nicer_spect`; user rulings: SCORPEON is NICER's background, products where `nicerl3-spect`
+  and the archive put them).
