@@ -660,8 +660,14 @@ SCORPEON parameters free as the script sets them, `cor_norm` ends at its lower l
 3.914) and `trel_norm` at 0 (a priori 5.954), and XSPEC pegs `Gamma` at its start ("zero alpha-matrix
 diagonal element"): C 12390.9 / 147 at 1–10 keV, 154535.8 / 204 at 0.22–15 keV. Cause (main's
 investigation): XSPEC 13.0's analytic gradient; with `xset DISABLE_ANALYTIC_GRAD yes`, now set by
-`envs/xspec/boot.py` for every analyst session, the free fit converges (`Gamma` 2.883 ± 0.010, C 7285 / 147).
-The real-data test runs the boot file and asks the fit to converge. `free_parameters` names a named model's
+`envs/xspec/boot.py` for every analyst session, the free fit converges through `store produce`: 1–10 keV
+C 7285.0 / 147, `Gamma` 2.8826 ± 0.0099, `nH` 0.614, with `cor_norm` at its lower limit (3.327), `trel_norm`
+0 and `leel_norm` 1120 (its range is wide by design: the thread leaves LEEL free); 0.22–15 keV C 126787.4 /
+204, `Gamma` 3.271 ± 0.004 (frozen SCORPEON 127204.7 / 210; archive static file 125279.3 / 210). The
+real-data test runs the boot file and asks the fit to converge.
+**Host gap** (main, 2026-11-30): this change edits `tests/test_outputs.py` (its staging), so the CI
+pipeline counts its `cygx1_ixpe`/`cygx1_nustar` data tests as the change's; those data sets are absent on
+this host, so `layer_b.data` fails here until they are placed. `free_parameters` names a named model's
 parameters `<model>:<component>.<parameter>` (`nxb:niscorpv23_nxb.cor_norm`), so the fit tools report
 the background parameters fitted with the source.
 
