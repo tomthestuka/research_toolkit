@@ -14,6 +14,7 @@ import json
 import os
 import shutil
 import stat
+import sys
 import tempfile
 from pathlib import Path
 
@@ -215,6 +216,9 @@ def test_nicer_spect_and_load_data_fit_a_real_observation_with_the_scorpeon_mode
     free = xspec_help.free_parameters()["model"]["1"]
     assert "nxb:" + AllModels(1, "nxb").componentNames[0] + ".cor_norm" in free and "nthComp.Gamma" in free
     assert 0 < Fit.statistic < float("inf") and Fit.dof > 100
+    print(f"FIT 6643010101 1-10 keV: C {Fit.statistic:.1f} / {Fit.dof}, Gamma {free['nthComp.Gamma']['value']:.4f} "
+          f"+/- {free['nthComp.Gamma']['sigma']:.4f}, " + ", ".join(
+              f"{k} {v['value']:.4g}" for k, v in free.items() if k.startswith(("nxb:", "sky:"))), file=sys.stderr)
     assert free["nthComp.Gamma"]["value"] != 2.3 and free["nthComp.Gamma"]["sigma"] > 0, \
         "the source model converges beside the free SCORPEON parameters"
     xspec_help.check_mark(indices)
