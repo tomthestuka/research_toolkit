@@ -481,3 +481,45 @@ def test_a_completion_refused_412_over_other_bytes_fails_honestly(store, tmp_pat
     with pytest.raises(storelib.StoreError, match="already holds other bytes"):
         _produce(store, _writer({"big.dat": os.urandom(6 * 1024)}))
     assert _product_row(claim["recipe_hash"])[0] == "failed"
+
+
+# ------------------------------------------------------------------ liveness (no store): retries and the catalog wait
+
+def _s3_keys(monkeypatch):
+    for name, value in {"AWS_ACCESS_KEY_ID": "k", "AWS_SECRET_ACCESS_KEY": "s",
+                        "AWS_ENDPOINT_URL_S3": "http://127.0.0.1:9", "TOOLKIT_STORE": "db"}.items():
+        monkeypatch.setenv(name, value)
+
+
+@pytest.mark.parametrize("make, attempts", [(st.client, 3), (st._completion_client, 1)])
+def test_an_s3_client_pins_botocore_standard_retry_mode(monkeypatch, make, attempts):
+    """A host's AWS_RETRY_MODE or AWS_MAX_ATTEMPTS changes neither the mode nor the attempts."""
+    _s3_keys(monkeypatch)
+    monkeypatch.setenv("AWS_RETRY_MODE", "adaptive")
+    monkeypatch.setenv("AWS_MAX_ATTEMPTS", "9")
+    retries = make().meta.config.retries
+    assert retries["mode"] == "standard"
+    assert retries["total_max_attempts"] == attempts
+
+
+def test_the_catalog_connection_waits_at_most_pgconnect_timeout(monkeypatch):
+    """A catalog that accepts the connection and never answers is given up after PGCONNECT_TIMEOUT
+    (libpq reads it), not waited on for ever."""
+    import socket
+    import time
+
+    import psycopg
+
+    silent = socket.socket()
+    silent.bind(("127.0.0.1", 0))
+    silent.listen(1)
+    try:
+        for name, value in {"PGHOST": "127.0.0.1", "PGPORT": str(silent.getsockname()[1]), "PGUSER": "u",
+                            "PGDATABASE": "d", "PGCONNECT_TIMEOUT": "1", "TOOLKIT_STORE": "db"}.items():
+            monkeypatch.setenv(name, value)
+        began = time.monotonic()
+        with pytest.raises(psycopg.OperationalError):
+            storelib.connect()
+        assert time.monotonic() - began < 5
+    finally:
+        silent.close()
