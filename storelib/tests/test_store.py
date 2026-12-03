@@ -485,16 +485,12 @@ def test_a_completion_refused_412_over_other_bytes_fails_honestly(store, tmp_pat
 
 # ------------------------------------------------------------------ liveness (no store): retries and the catalog wait
 
-T1 = pytest.mark.xfail(strict=True, reason="store-liveness row T1")
-
-
 def _s3_keys(monkeypatch):
     for name, value in {"AWS_ACCESS_KEY_ID": "k", "AWS_SECRET_ACCESS_KEY": "s",
                         "AWS_ENDPOINT_URL_S3": "http://127.0.0.1:9", "TOOLKIT_STORE": "db"}.items():
         monkeypatch.setenv(name, value)
 
 
-@T1
 @pytest.mark.parametrize("make, attempts", [(st.client, 3), (st._completion_client, 1)])
 def test_an_s3_client_pins_botocore_standard_retry_mode(monkeypatch, make, attempts):
     """A host's AWS_RETRY_MODE or AWS_MAX_ATTEMPTS changes neither the mode nor the attempts."""

@@ -102,7 +102,8 @@ def _require(names) -> None:
 
 
 def client():
-    """A boto3 S3 client from the environment: path-style addressing, the request checksum sent only
+    """A boto3 S3 client from the environment: botocore's standard retry mode, three attempts in all
+    (a host's ``AWS_RETRY_MODE`` or ``AWS_MAX_ATTEMPTS`` changes neither), path-style addressing, the request checksum sent only
     where this module names one, every response checksum the client knows checked. Refused on a store
     the toolkit is not used on (:func:`toolkit_stores`)."""
     _require(_S3_VARIABLES)
@@ -111,7 +112,7 @@ def client():
     from botocore.config import Config
 
     return boto3.client("s3", region_name=os.environ.get("AWS_REGION") or "us-east-1",
-                        config=Config(s3={"addressing_style": "path"}, retries={"max_attempts": 3},
+                        config=Config(s3={"addressing_style": "path"}, retries={"mode": "standard", "total_max_attempts": 3},
                                       request_checksum_calculation="when_required",
                                       response_checksum_validation="when_supported"))
 
@@ -126,14 +127,15 @@ def _completion_client():
 
     return boto3.client("s3", region_name=os.environ.get("AWS_REGION") or "us-east-1",
                         config=Config(s3={"addressing_style": "path"}, read_timeout=COMPLETE_TIMEOUT_S,
-                                      retries={"total_max_attempts": 1},
+                                      retries={"mode": "standard", "total_max_attempts": 1},
                                       request_checksum_calculation="when_required",
                                       response_checksum_validation="when_supported"))
 
 
 def connect():
     """An autocommit psycopg connection to the store's catalog, as libpq's ``PG*`` variables name it;
-    refused on a store the toolkit is not used on (:func:`toolkit_stores`)."""
+    refused on a store the toolkit is not used on (:func:`toolkit_stores`). The wait is bounded by the
+    runtime's ``PGCONNECT_TIMEOUT`` (libpq applies it, to a catalog that accepts and never answers too)."""
     _require(_PG_VARIABLES)
     _declared(store_name())
     import psycopg
