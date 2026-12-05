@@ -623,6 +623,15 @@ and `mpu7_bg.py` (the SCORPEON model, `bkgformat=script outlang=python`).
   `NICERL2_TIMEOUT_S` (3600 s); call ceiling 7200 s. Measured: `nicerl2` took 65 s on 1133010132 and 224 s on 1200120103; the whole
   call on 1200120103 took 357 s against a CI store (staging 2.3 GB, storing 0.93 GB; then `nicer_spect` 36 s,
   EXPOSURE 11028; 2026-12-04).
+- Both tools run their HEASoft task through `NICER._run`, in a session of its own: a task past its bound
+  is ended with its whole process group (`nicerl2`'s Perl runs its subtasks as child processes) and
+  `RuntimeError` names the bound and the output's tail. Each production claims its recipe for `LEASE_S`
+  (3 h), above both call ceilings, so a claim never lapses while its call runs (stateless review F1).
+  `nicer_l2`'s scratch peaks near three times the gunzipped download (the staged download, `nicerl2`'s ufa
+  events, the outputs; about 7 GB for 1200120103).
+- `NICER.check_spect(record)` — `ValueError` unless the product's `recipe.json` names the tool `TOOL` at
+  `algorithm_version` 2 or above (version 1 read an archive download's cleaned events); `load_data` calls it
+  on every NICER record before staging (review F2).
 - `NICER.names(obs)` — `nicerl3-spect`'s default output names.
 - `NICER.products(obs, obs_dir)` — the products in `obs_dir`'s `xti/event_cl/` (a staged `nicer_spect`
   product); returns `{"folder", "pha", "rmf", "arf", "background"}`, `background` the SCORPEON model
@@ -1003,3 +1012,12 @@ Instrumental background rejection follows the method described in [Di Marco et a
   code: `test_the_archives_own_products_with_a_static_background_are_found_in_xti_products`,
   `test_a_static_background_loads_only_when_scorpeon_made_it` and the `products` refusal cases for both
   folders and both background forms.
+- 2026-12-05 — Stateless review (`auto_research/logs/dev/reviews/nicer_l2.md`) fixes: each NICER
+  production claims for `LEASE_S` (3 h, above both call ceilings; F1); `load_data` refuses a NICER
+  spectrum not made by `nicer_spect` version 2 or above (`NICER.check_spect`, F2); a task past its bound is
+  ended with its subtasks (`NICER._run`, F4). Tests: the lease reaches `storelib.produce` and outlasts
+  both ceilings, a hanging stand-in `nicerl2` and its child are ended within the bound, a seeded `spect`
+  product is refused by `check_spect` and by `load_data` before staging. Residuals: a NICER download still
+  GPG-encrypted is refused as holding no unfiltered events (not as locked); the leap-second table and
+  HEASoft fixes that leave `fversion` unchanged are not in `nicer_l2`'s recipe; the geomagnetic files are
+  hashed whole, so each update of them makes a new product.

@@ -109,3 +109,15 @@ def test_nicer_l2_entry_takes_the_download_alone_and_stores_the_level2_product()
     assert "3C50" in schema["description"] and "SCORPEON" in schema["description"]
     assert entry["returns"] == {"$stdout": "log", "/obsid": "measured", "/record": "measured",
                                 "/made": "measured", "/files": "measured"}
+
+
+def test_the_nicer_tools_claims_outlast_their_calls():
+    """A production's claim lapsing while its call still runs lets another unit take it over and refuses
+    this call's commit: each tool's lease is above its call ceiling, which is above the task's own bound."""
+    import yaml
+
+    from xspec_utils.lib import NICER
+
+    ceilings = yaml.safe_load((ROOT / "xspec_utils" / "tool_config.yaml").read_text())["call_timeout_s"]
+    assert NICER.LEASE_S > ceilings["nicer_l2"] > NICER.NICERL2_TIMEOUT_S
+    assert NICER.LEASE_S > ceilings["nicer_spect"] > NICER.SPECT_TIMEOUT_S

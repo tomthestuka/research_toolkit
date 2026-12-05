@@ -1,11 +1,11 @@
 """The data catalog as an analyst reads it: which products the store holds (standard library,
-``storelib``, and ``heasarc_utils``' mission profiles to find a raw download's level-2 event).
+``storelib``, and ``heasarc_utils``' mission profiles to find a raw download's representative event file).
 
 One line per product the catalog holds as committed or verified: the current product of each
 (bucket, kind, subject) and any made after it, newest first, with its record (what a tool that reads it takes).
-A raw download names the observed source as its level-2 event's header does (the FITS ``OBJECT``
+A raw download names the observed source as its representative event file's header does (the FITS ``OBJECT``
 keyword, read from the first blocks of the file by one version-pinned ranged GET), and is marked
-**LOCKED, NOT USABLE** when that event is GPG-encrypted (an observation still in its proprietary
+**LOCKED, NOT USABLE** when that file is GPG-encrypted (an observation still in its proprietary
 period).
 """
 
@@ -85,7 +85,7 @@ def _header_cards(fh) -> dict[str, str]:
 
 
 def _source_name(s3, record: dict) -> str | None:
-    """The source a level-2 event file names in its header (FITS ``OBJECT``; without one, its
+    """The source an event file names in its header (FITS ``OBJECT``; without one, its
     ``RA_OBJ``/``DEC_OBJ``), or ``None``, read through ``storelib.read_range`` (the record's version).
     A name outside :data:`_NAME_RE` is not shown."""
     try:

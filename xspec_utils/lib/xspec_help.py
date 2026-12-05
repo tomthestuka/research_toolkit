@@ -202,7 +202,8 @@ def load_data(
                              f'channels nicerl3-spect marks good (its noticerange 22:1500); got {nicer_erange}')
     staged = staged or tempfile.mkdtemp(prefix='load_data-staged-')
     folders = {inst: _staged_folders(inst, epoch.get(inst) or [], records, staged, read_only=(inst == 'IXPE'),
-                                     kind=_NICER.KIND if inst == 'NICER' else None)
+                                     kind=_NICER.KIND if inst == 'NICER' else None,
+                                     check=_NICER.check_spect if inst == 'NICER' else None)
                for inst, records in (('IXPE', ixpe), ('NICER', nicer), ('NuSTAR', nustar)) if inst in epoch}
 
     if clear_existing:
@@ -511,11 +512,12 @@ def free_lines(free: dict) -> str:
 
 
 def _staged_folders(inst: str, obs_list: list, records, staged: str, *, read_only: bool,
-                    kind: str | None = None) -> list:
+                    kind: str | None = None, check=None) -> list:
     """The staged folder of each ObsID of ``inst`` in ``obs_list``: ``records`` (one record or a list,
     one per ObsID in order, each naming its product's ``recipe.json``) staged below ``staged``. A record
     whose key names another subject than its ObsID, or another product kind than ``kind`` when one is
-    given (NICER: ``nicer_spect``'s ``spect``), is refused before anything is staged."""
+    given (NICER: ``nicer_spect``'s ``spect``), or one ``check(record)`` refuses (NICER:
+    ``NICER.check_spect``), is refused before anything is staged."""
     import storelib
 
     records = [records] if isinstance(records, dict) else list(records or [])
@@ -534,6 +536,8 @@ def _staged_folders(inst: str, obs_list: list, records, staged: str, *, read_onl
         if kind is not None and parts[0] != kind:
             raise ValueError(f"{inst} {obs}: pass nicer_spect's product ({kind}/{obs}/.../recipe.json, made from "
                              f"nicer_l2's level-2 product), not {record['key']}")
+        if check is not None:
+            check(record)
     return storelib.stage_in(records, staged, read_only=read_only) if records else []
 
 

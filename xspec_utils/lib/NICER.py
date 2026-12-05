@@ -79,6 +79,10 @@ SETTINGS = {"bkgmodeltype": "scorpeon", "bkgformat": "script", "outlang": "pytho
 BATCH = {"HEADASNOQUERY": "", "HEADASPROMPT": "/dev/null"}
 #: How long one ``nicerl3-spect`` run may take (seconds), below the tool's call timeout (tool_config.yaml).
 SPECT_TIMEOUT_S = 3000
+#: How long a production of :func:`nicer_l2` or :func:`nicer_spect` may hold its claim (seconds): above both
+#: tools' call timeout ceilings (``tool_config.yaml``: 7200 s, 3600 s), so a claim never lapses while its call
+#: can still be running (a lapsed claim is taken over by another unit, and this call's commit refused).
+LEASE_S = 3 * 3600
 
 
 #: The energies (keV) of the channels ``nicerl3-spect`` marks good: its default ``noticerange`` 22:1500
@@ -162,6 +166,24 @@ def observation(record) -> str:
     return _listed_obsid(record, r"xti/event_cl/ni(\d+)_0mpu7_cl\.evt", "cleaned event file", wanted)
 
 
+def check_spect(record) -> None:
+    """Raise :class:`ValueError` unless ``record`` names a product :func:`nicer_spect` made from a level-2
+    product: its ``recipe.json`` (one ranged read) names the tool :data:`TOOL` at an ``algorithm_version`` of
+    at least 2 (version 1 read an archive download's cleaned events, which may be of an old processing)."""
+    import json
+
+    import storelib
+
+    record = storelib.check_record(record)
+    body = json.loads(storelib.read_range(record, storelib.resolve(record)["size"]))
+    recipe = body.get("recipe") or {}
+    version = str(recipe.get("algorithm_version", ""))
+    if recipe.get("tool") != TOOL or not version.isdigit() or int(version) < 2:
+        raise ValueError(f"{record['key']} is no spectrum nicer_spect made from a level-2 product (its recipe "
+                         f"names {recipe.get('tool')!r} version {version!r}); reduce the download with nicer_l2, "
+                         "then make the spectrum with nicer_spect, and pass that product")
+
+
 def _versions() -> dict:
     """What, besides the tool and its settings, decides ``nicerl2``'s and ``nicerl3-spect``'s bytes: the HEASoft release
     (``fversion``) and the NICER calibration index of the CALDB it reads (``$CALDB/data/nicer/xti/
@@ -170,6 +192,25 @@ def _versions() -> dict:
                              env={**os.environ, **BATCH}).stdout.strip()
     index = Path(os.environ["CALDB"]) / "data/nicer/xti/caldb.indx"
     return {"heasoft": heasoft, "nicer_caldb_index_sha256": hashlib.sha256(index.read_bytes()).hexdigest()}
+
+
+def _run(args: list[str], cwd: Path, timeout_s: int):
+    """Run the HEASoft task ``args`` from ``cwd`` with no console (:data:`BATCH`), in a session of its own,
+    and return the finished process (``returncode``, ``stdout``, ``stderr``). A Perl task such as
+    ``nicerl2`` runs its subtasks as child processes, so a task still running after ``timeout_s`` seconds is
+    ended with its whole process group, and :class:`RuntimeError` names the bound and its output's tail."""
+    import signal
+
+    with subprocess.Popen(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                          env={**os.environ, **BATCH}, start_new_session=True) as proc:
+        try:
+            out, err = proc.communicate(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            out, err = proc.communicate()
+            raise RuntimeError(f"{args[0]} did not finish within {timeout_s} s and was ended with its "
+                               f"subtasks:\n{(out + err)[-4000:]}") from None
+    return subprocess.CompletedProcess(args, proc.returncode, out, err)
 
 
 def _geomag() -> dict:
@@ -237,8 +278,7 @@ def nicer_l2(raw: dict) -> dict:
             (run_dir / obs).symlink_to(folder, target_is_directory=True)
             args = ["nicerl2", f"indir={run_dir / obs}", f"cldir={work / REDUCED}", f"mkfile={work / mkf}",
                     "clobber=YES"]
-            done = subprocess.run(args, cwd=run_dir, capture_output=True, text=True, timeout=NICERL2_TIMEOUT_S,
-                                  env={**os.environ, **BATCH})
+            done = _run(args, run_dir, NICERL2_TIMEOUT_S)
         log.append(done.stdout + done.stderr)
         if done.returncode != 0:
             raise RuntimeError(f"nicerl2 {obs} ended with status {done.returncode}:\n"
@@ -249,7 +289,8 @@ def nicer_l2(raw: dict) -> dict:
         return [work / cl, work / mkf]
 
     out = storelib.produce(bucket="nicer", kind=L2_KIND, subject=obs, tool=L2_TOOL,
-                           algorithm_version=L2_ALGORITHM_VERSION, settings=settings, inputs=[record], make=make)
+                           algorithm_version=L2_ALGORITHM_VERSION, settings=settings, inputs=[record], make=make,
+                           lease_s=LEASE_S)
     return _summary(obs, out, log)
 
 
@@ -274,7 +315,8 @@ def nicer_spect(l2: dict) -> dict:
     the one its cleaned events name, :func:`observation`); an archive download is refused, naming
     :func:`nicer_l2`. The product is staged into a temporary folder (``storelib.stage_in``, each file
     checked against its recorded hash; the folder is removed afterwards), its cleaned event file
-    ``xti/event_cl/ni<obsid>_0mpu7_cl.evt`` and filter file ``auxil/ni<obsid>.mkf`` are linked into the production's ObsID folder, and
+    ``xti/event_cl/ni<obsid>_0mpu7_cl.evt`` and filter file ``auxil/ni<obsid>.mkf`` are linked into the
+    production's ObsID folder, and
     ``nicerl3-spect <obsid>`` runs as the SCORPEON threads run it, from the folder holding the ObsID
     folder (https://heasarc.gsfc.nasa.gov/docs/nicer/analysis_threads/scorpeon-xspec/), with
     :data:`SETTINGS` and every other parameter at its default. Its outputs (spectrum, responses, sky ARF,
@@ -314,8 +356,7 @@ def nicer_spect(l2: dict) -> dict:
             run_dir.mkdir()
             (run_dir / obs).symlink_to(work, target_is_directory=True)
             args = ["nicerl3-spect", obs, *(f"{k}={v}" for k, v in SETTINGS.items()), "clobber=YES"]
-            done = subprocess.run(args, cwd=run_dir, capture_output=True, text=True, timeout=SPECT_TIMEOUT_S,
-                                  env={**os.environ, **BATCH})
+            done = _run(args, run_dir, SPECT_TIMEOUT_S)
         log.append(done.stdout + done.stderr)
         if done.returncode != 0:
             raise RuntimeError(f"nicerl3-spect {obs} ended with status {done.returncode}:\n"
@@ -324,5 +365,5 @@ def nicer_spect(l2: dict) -> dict:
         return None
 
     out = storelib.produce(bucket="nicer", kind=KIND, subject=obs, tool=TOOL, algorithm_version=ALGORITHM_VERSION,
-                           settings=settings, inputs=[record], make=make)
+                           settings=settings, inputs=[record], make=make, lease_s=LEASE_S)
     return _summary(obs, out, log)

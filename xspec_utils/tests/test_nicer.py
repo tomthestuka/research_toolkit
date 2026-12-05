@@ -94,6 +94,12 @@ for rel in [f"xti/event_uf/ni{obs}_0mpu0_uf.evt", f"xti/hk/ni{obs}_0mpu0.hk", f"
 assert (indir / f"xti/event_uf/ni{obs}_0mpu0_uf.evt").read_bytes() == b"unfiltered 0"
 assert mkfile.read_bytes() == b"filter file" and os.access(mkfile, os.W_OK), "a writable copy of the mkf"
 assert not mkfile.resolve().is_relative_to(indir.resolve()), "the copy lies outside the observation"
+if os.environ.get("STAND_IN_HANG"):
+    import subprocess, time
+    child = subprocess.Popen(["sleep", "60"])   # a subtask, as nicerl2's Perl runs its tasks
+    Path(os.environ["STAND_IN_HANG"]).write_text(str(child.pid))
+    print("nicercal running", flush=True)
+    time.sleep(60)
 if os.environ.get("STAND_IN_STATUS"):
     print("nicerl2: no good time")
     sys.exit(int(os.environ["STAND_IN_STATUS"]))
@@ -122,11 +128,18 @@ def nicerl2(nicerl3_spect, tmp_path, monkeypatch):
     return nicerl3_spect
 
 
-def test_nicer_l2_stores_the_cleaned_events_and_the_revised_filter_file(seed, store, nicerl2, tmp_path):
+def test_nicer_l2_stores_the_cleaned_events_and_the_revised_filter_file(seed, store, nicerl2, tmp_path,
+                                                                       monkeypatch):
     import hashlib
 
     import storelib
 
+    leases, produce = [], storelib.produce
+
+    def claimed(**kwargs):   # the real production, its lease noted
+        leases.append(kwargs.get("lease_s"))
+        return produce(**kwargs)
+    monkeypatch.setattr(storelib, "produce", claimed)
     obs, raw = _raw(seed, store, 5)
     result = NICER.nicer_l2(raw)
 
@@ -162,6 +175,7 @@ def test_nicer_l2_stores_the_cleaned_events_and_the_revised_filter_file(seed, st
 
     spect = NICER.nicer_spect(record)
     assert spect["made"] is True and spect["record"]["key"].startswith(f"spect/{obs}/")
+    assert leases == [NICER.LEASE_S] * 3, "each claim outlasts its call (test_manifest)"
     assert [c["argv"][0] for c in nicerl2()][1:] == [obs], "nicer_spect reads the level-2 product"
 
 
@@ -177,6 +191,46 @@ def test_a_failed_nicerl2_names_its_status_and_stores_nothing(seed, store, nicer
     monkeypatch.delenv("STAND_IN_NO_CL")
     assert NICER.nicer_l2(raw)["made"] is True, "the failed runs stored nothing the next one could reuse"
     assert len(nicerl2()) == 3
+
+
+def test_a_nicerl2_past_its_bound_is_ended_with_its_subtasks_and_stores_nothing(seed, store, nicerl2, monkeypatch,
+                                                                                  tmp_path):
+    import time
+
+    obs, raw = _raw(seed, store, 9)
+    pid_file = tmp_path / "child.pid"
+    monkeypatch.setenv("STAND_IN_HANG", str(pid_file))
+    monkeypatch.setattr(NICER, "NICERL2_TIMEOUT_S", 3)
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="nicerl2 did not finish within 3 s and was ended with its subtasks"
+                                           ":\nnicercal running"):
+        NICER.nicer_l2(raw)
+    assert time.monotonic() - started < 30, "the bound holds"
+    child = int(pid_file.read_text())
+    time.sleep(0.5)
+    with pytest.raises(ProcessLookupError):
+        os.kill(child, 0)   # the subtask was ended too (reaped by init once killed)
+    monkeypatch.delenv("STAND_IN_HANG")
+    assert NICER.nicer_l2(raw)["made"] is True, "the ended run stored nothing the next one could reuse"
+
+
+def test_load_data_takes_only_a_spectrum_nicer_spect_made_from_a_level2_product(seed, store, nicerl2, tmp_path):
+    """A spect product nicer_spect version 2 made passes; one any other producer made (here the seed
+    channel; in the store, nicer_spect version 1, which read the archive's cleaned events) is refused before
+    anything is staged."""
+    from xspec_utils.lib import xspec_help
+
+    obs, l2 = _level2(seed, store, 10)
+    NICER.check_spect(NICER.nicer_spect(l2)["record"])
+    other = seed(kind="spect", subject=obs, bucket="nicer",
+                 files={f"xti/event_cl/ni{obs}mpu7_sr.pha": base64.b64encode(b"spectrum").decode("ascii")})["record"]
+    with pytest.raises(ValueError, match="is no spectrum nicer_spect made from a level-2 product"):
+        NICER.check_spect(other)
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    with pytest.raises(ValueError, match="reduce the download with nicer_l2, then make the spectrum"):
+        xspec_help.load_data({"NICER": [obs], "STATE": "test"}, nicer=[other], staged=str(staged))
+    assert not any(staged.iterdir()), "refused before staging"
 
 
 def test_nicer_l2_refuses_a_product_holding_no_unfiltered_events_before_running(seed, store, nicerl2):
