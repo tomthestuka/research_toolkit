@@ -1,10 +1,16 @@
-"""nicer_spect stages a stored NICER download, runs nicerl3-spect as the SCORPEON threads run it (from the
-folder holding the ObsID folder, with the SCORPEON model script in PyXspec form) and stores its outputs
-at the paths nicerl3-spect gave them, once per recipe.
+"""NICER's two reduction tools, each storing its outputs once per recipe:
 
-``nicerl3-spect`` is HEASoft's program, outside the code under test: these tests put a stand-in of it on
-``PATH`` that checks what it is given and writes its outputs under their documented default names
-beside the cleaned events (HEASoft help ``nicerl3-spect``). The real program runs in the slow data test.
+* nicer_l2 stages a stored NICER archive download (read-only), runs nicerl2 on it as the NICER thread runs
+  it on read-only archive data (a writable output folder and a writable copy of the filter file) and stores
+  the cleaned events and the revised filter file as the level-2 product;
+* nicer_spect stages that level-2 product, runs nicerl3-spect as the SCORPEON threads run it (from the
+  folder holding the ObsID folder, with the SCORPEON model script in PyXspec form) and stores its outputs
+  at the paths nicerl3-spect gave them.
+
+``nicerl2`` and ``nicerl3-spect`` are HEASoft's programs, outside the code under test: these tests put
+stand-ins of them on ``PATH`` that check what they are given and write their outputs under their
+documented default names (HEASoft help ``nicerl2``, ``nicerl3-spect``). The real programs run in the slow
+data tests.
 """
 
 from __future__ import annotations
@@ -36,8 +42,8 @@ if os.environ.get("STAND_IN_STATUS"):
     print("no good exposure")
     sys.exit(int(os.environ["STAND_IN_STATUS"]))
 cl = Path(obs, "xti/event_cl")
-assert (cl / f"ni{obs}_0mpu7_cl.evt").read_bytes() == b"cleaned events"
-assert Path(obs, "auxil", f"ni{obs}.mkf").read_bytes() == b"filter file"
+assert (cl / f"ni{obs}_0mpu7_cl.evt").read_bytes().startswith(b"cleaned events")
+assert Path(obs, "auxil", f"ni{obs}.mkf").read_bytes().startswith(b"filter file")
 root = cl / f"ni{obs}mpu7"
 for suffix in ("_sr.pha", ".rmf", ".arf", "_sk.arf", "_bg.rmf"):
     Path(f"{root}{suffix}").write_text(suffix)
@@ -68,12 +74,157 @@ def nicerl3_spect(tmp_path, monkeypatch):
     shutil.rmtree(scratch, ignore_errors=True)
 
 
-def _download(seed, store, n: int) -> tuple[str, dict]:
-    """A NICER archive download of a test ObsID (its cleaned events, filter file and an archive product),
-    seeded as a product of kind raw in the nicer bucket; ``(obsid, record)``."""
-    obs = str(int(store["tag"], 16))[-9:].rjust(9, "0") + str(n)
-    files = {f"xti/event_cl/ni{obs}_0mpu7_cl.evt": b"cleaned events", f"auxil/ni{obs}.mkf": b"filter file",
-             f"auxil/ni{obs}.att": b"attitude", f"xti/products/ni{obs}mpu7_sr.pha": b"archive spectrum"}
+#: The nicerl2 stand-in: records its arguments, working folder and console settings; checks that the
+#: observation folder holds the standard layout read-only, that the filter file it is given is a writable copy
+#: of the archive's outside that folder and that its output folder is writable; then writes nicerl2's outputs
+#: (each MPU's ufa events, the master ufa and cl events) into the output folder and revises the filter file.
+NICERL2 = r"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+args = dict(a.split("=", 1) for a in sys.argv[1:])
+with open(os.environ["STAND_IN_LOG"], "a") as log:
+    log.write(json.dumps({"program": "nicerl2", "argv": sys.argv[1:], "cwd": os.getcwd(),
+                          "batch": [os.environ.get("HEADASNOQUERY"), os.environ.get("HEADASPROMPT")]}) + "\n")
+indir, cldir, mkfile = Path(args["indir"]), Path(args["cldir"]), Path(args["mkfile"])
+obs = indir.name
+for rel in [f"xti/event_uf/ni{obs}_0mpu0_uf.evt", f"xti/hk/ni{obs}_0mpu0.hk", f"auxil/ni{obs}.mkf",
+            f"auxil/ni{obs}.att", f"auxil/ni{obs}.orb"]:
+    assert (indir / rel).is_file(), rel
+    assert not os.access(indir / rel, os.W_OK), f"{rel}: the archive data is read-only"
+assert (indir / f"xti/event_uf/ni{obs}_0mpu0_uf.evt").read_bytes() == b"unfiltered 0"
+assert mkfile.read_bytes() == b"filter file" and os.access(mkfile, os.W_OK), "a writable copy of the mkf"
+assert not mkfile.resolve().is_relative_to(indir.resolve()), "the copy lies outside the observation"
+if os.environ.get("STAND_IN_STATUS"):
+    print("nicerl2: no good time")
+    sys.exit(int(os.environ["STAND_IN_STATUS"]))
+for m in range(8):
+    (cldir / f"ni{obs}_0mpu{m}_ufa.evt").write_text(f"ufa {m}")
+if not os.environ.get("STAND_IN_NO_CL"):
+    (cldir / f"ni{obs}_0mpu7_cl.evt").write_bytes(b"cleaned events v15")
+with open(mkfile, "ab") as f:
+    f.write(b" +SOLAR_PHI")
+print("Event files written")
+"""
+
+
+@pytest.fixture
+def nicerl2(nicerl3_spect, tmp_path, monkeypatch):
+    """The nicerl2 stand-in beside nicerl3-spect's on PATH, a GEOMAG_PATH holding the geomagnetic files
+    filtcolumns=NICERV6 reads; the shared log of calls."""
+    program = tmp_path / "bin" / "nicerl2"
+    program.write_text(NICERL2)
+    program.chmod(program.stat().st_mode | stat.S_IXUSR)
+    geomag = tmp_path / "geomag"
+    geomag.mkdir()
+    (geomag / "kp_potsdam.fits").write_bytes(b"kp")
+    (geomag / "solarphi_oulu.fits").write_bytes(b"solar phi")
+    monkeypatch.setenv("GEOMAG_PATH", str(geomag))
+    return nicerl3_spect
+
+
+def test_nicer_l2_stores_the_cleaned_events_and_the_revised_filter_file(seed, store, nicerl2, tmp_path):
+    import hashlib
+
+    import storelib
+
+    obs, raw = _raw(seed, store, 5)
+    result = NICER.nicer_l2(raw)
+
+    [call] = nicerl2()
+    assert call["program"] == "nicerl2" and call["batch"] == ["", "/dev/null"], "no console"
+    indir, cldir, mkfile = (a.split("=", 1)[1] for a in call["argv"][:3])
+    assert [a.split("=", 1)[0] for a in call["argv"]] == ["indir", "cldir", "mkfile", "clobber"]
+    assert call["argv"][3] == "clobber=YES" and Path(indir).name == obs
+    assert not Path(call["cwd"]).exists() and not Path(call["cwd"]).is_relative_to(tmp_path), "scratch, removed"
+    assert result["made"] is True and result["obsid"] == obs and result["exit_code"] == 0
+    cl, mkf = f"xti/event_cl/ni{obs}_0mpu7_cl.evt", f"auxil/ni{obs}.mkf"
+    assert result["files"] == sorted([cl, mkf]), "the ufa events (3C50's input) are not stored"
+    record = result["record"]
+    assert record["bucket"] == "nicer" and record["key"].startswith(f"l2/{obs}/")
+    assert "Event files written" in result["stdout"] and result["stdout"].splitlines()[-1] == (
+        f"Stored the product db/nicer/{record['key']} version {record['version_id']}, 2 files.")
+    [folder] = storelib.stage_in(record, tmp_path / "out")
+    assert (folder / cl).read_bytes() == b"cleaned events v15"
+    assert (folder / mkf).read_bytes() == b"filter file +SOLAR_PHI", "the filter file nicerl2 revised"
+    [archive] = storelib.stage_in(raw, tmp_path / "raw")
+    assert (archive / mkf).read_bytes() == b"filter file", "the download itself is untouched"
+    recipe = json.loads((folder / "recipe.json").read_text())["recipe"]
+    assert recipe["kind"] == "l2" and recipe["tool"] == NICER.L2_TOOL
+    assert recipe["inputs"] == [{k: raw[k] for k in ("store", "bucket", "key", "version_id")}]
+    settings = recipe["settings"]
+    assert settings["heasoft"] and settings["nicer_caldb_index_sha256"] == hashlib.sha256(b"index").hexdigest()
+    assert settings["geomag_sha256"] == {"kp_potsdam.fits": hashlib.sha256(b"kp").hexdigest(),
+                                         "solarphi_oulu.fits": hashlib.sha256(b"solar phi").hexdigest()}
+
+    again = NICER.nicer_l2(raw)
+    assert again["made"] is False and again["record"] == record and again["files"] == result["files"]
+    assert len(nicerl2()) == 1, "the same recipe is answered from the store"
+
+    spect = NICER.nicer_spect(record)
+    assert spect["made"] is True and spect["record"]["key"].startswith(f"spect/{obs}/")
+    assert [c["argv"][0] for c in nicerl2()][1:] == [obs], "nicer_spect reads the level-2 product"
+
+
+def test_a_failed_nicerl2_names_its_status_and_stores_nothing(seed, store, nicerl2, monkeypatch):
+    obs, raw = _raw(seed, store, 6)
+    monkeypatch.setenv("STAND_IN_STATUS", "1")
+    with pytest.raises(RuntimeError, match=f"nicerl2 {obs} ended with status 1:\\nnicerl2: no good time"):
+        NICER.nicer_l2(raw)
+    monkeypatch.delenv("STAND_IN_STATUS")
+    monkeypatch.setenv("STAND_IN_NO_CL", "1")
+    with pytest.raises(RuntimeError, match=f"nicerl2 {obs} wrote no cleaned event file ni{obs}_0mpu7_cl.evt"):
+        NICER.nicer_l2(raw)
+    monkeypatch.delenv("STAND_IN_NO_CL")
+    assert NICER.nicer_l2(raw)["made"] is True, "the failed runs stored nothing the next one could reuse"
+    assert len(nicerl2()) == 3
+
+
+def test_nicer_l2_refuses_a_product_holding_no_unfiltered_events_before_running(seed, store, nicerl2):
+    obs, l2 = _level2(seed, store, 7)
+    with pytest.raises(ValueError, match=f"{l2['key']} holds no unfiltered event file"):
+        NICER.nicer_l2(l2)
+    with pytest.raises(ValueError, match="pass the record of a NICER archive download"):
+        NICER.nicer_l2({**l2, "bucket": "ixpe"})
+    assert nicerl2() == []
+
+
+def test_nicer_l2_needs_the_geomagnetic_files_its_filter_file_reads(seed, store, nicerl2, monkeypatch, tmp_path):
+    obs, raw = _raw(seed, store, 8)
+    (Path(os.environ["GEOMAG_PATH"]) / "solarphi_oulu.fits").unlink()
+    with pytest.raises(FileNotFoundError, match="solarphi_oulu.fits"):
+        NICER.nicer_l2(raw)
+    monkeypatch.delenv("GEOMAG_PATH")
+    with pytest.raises(RuntimeError, match="GEOMAG_PATH is unset"):
+        NICER.nicer_l2(raw)
+    assert nicerl2() == []
+
+
+def _obsid(store, n: int) -> str:
+    """A test ObsID of this test alone."""
+    return str(int(store["tag"], 16))[-9:].rjust(9, "0") + str(n)
+
+
+def _level2(seed, store, n: int) -> tuple[str, dict]:
+    """A NICER level-2 product of a test ObsID (its cleaned events and revised filter file, as nicer_l2
+    stores them), seeded as a product of kind l2 in the nicer bucket; ``(obsid, record)``."""
+    obs = _obsid(store, n)
+    files = {f"xti/event_cl/ni{obs}_0mpu7_cl.evt": b"cleaned events", f"auxil/ni{obs}.mkf": b"filter file"}
+    record = seed(kind="l2", subject=obs, bucket="nicer",
+                  files={k: base64.b64encode(v).decode("ascii") for k, v in files.items()})["record"]
+    return obs, record
+
+
+def _raw(seed, store, n: int, *, cleaned: bool = False) -> tuple[str, dict]:
+    """A NICER archive download of a test ObsID as acquire stores it (every MPU's unfiltered events and
+    housekeeping, the auxil/ files), seeded as a product of kind raw in the nicer bucket; ``cleaned`` adds
+    the archive's cleaned events too (a download of an earlier acquire version). ``(obsid, record)``."""
+    obs = _obsid(store, n)
+    files = {**{f"xti/event_uf/ni{obs}_0mpu{m}_uf.evt": f"unfiltered {m}".encode() for m in range(7)},
+             **{f"xti/hk/ni{obs}_0mpu{m}.hk": f"housekeeping {m}".encode() for m in range(7)},
+             f"auxil/ni{obs}.mkf": b"filter file", f"auxil/ni{obs}.att": b"attitude",
+             f"auxil/ni{obs}.orb": b"orbit", f"auxil/ni{obs}.cat": b"catalog"}
+    if cleaned:
+        files[f"xti/event_cl/ni{obs}_0mpu7_cl.evt"] = b"cleaned events"
     record = seed(kind="raw", subject=obs, bucket="nicer",
                   files={k: base64.b64encode(v).decode("ascii") for k, v in files.items()})["record"]
     return obs, record
@@ -83,8 +234,8 @@ def test_nicer_spect_stores_what_nicerl3_spect_wrote_beside_the_cleaned_events(s
                                                                                tmp_path):
     import storelib
 
-    obs, raw = _download(seed, store, 1)
-    result = NICER.nicer_spect(raw)
+    obs, l2 = _level2(seed, store, 1)
+    result = NICER.nicer_spect(l2)
 
     [call] = nicerl3_spect()
     assert call["argv"] == [obs, "bkgmodeltype=scorpeon", "bkgformat=script", "outlang=python", "ufafile=NONE",
@@ -103,14 +254,14 @@ def test_nicer_spect_stores_what_nicerl3_spect_wrote_beside_the_cleaned_events(s
     [folder] = storelib.stage_in(record, tmp_path / "out")
     assert (folder / f"{root}_bg.py").read_text() == f'nicer_diagrmf = "{obs}/{root}_bg.rmf"\n'
     found = NICER.products(obs, str(folder))
-    assert found["background"] == {"script": str(folder / f"{root}_bg.py")}
+    assert found["background"] == str(folder / f"{root}_bg.py")
     recipe = json.loads((folder / "recipe.json").read_text())["recipe"]
-    assert recipe["inputs"] == [{k: raw[k] for k in ("store", "bucket", "key", "version_id")}]
+    assert recipe["inputs"] == [{k: l2[k] for k in ("store", "bucket", "key", "version_id")}]
     assert {k: recipe["settings"][k] for k in NICER.SETTINGS} == NICER.SETTINGS
     assert recipe["settings"]["heasoft"] and recipe["settings"]["nicer_caldb_index_sha256"] == (
         "1bc04b5291c26a46d918139138b992d2de976d6851d0893b0476b85bfbdfc6e6")  # sha256(b"index")
 
-    again = NICER.nicer_spect(raw)
+    again = NICER.nicer_spect(l2)
     assert again["made"] is False and again["record"] == record and again["files"] == result["files"]
     assert again["stdout"].startswith("The store already held the product")
     assert len(nicerl3_spect()) == 1, "the same recipe is answered from the store"
@@ -118,22 +269,31 @@ def test_nicer_spect_stores_what_nicerl3_spect_wrote_beside_the_cleaned_events(s
 
 def test_a_failed_nicerl3_spect_names_its_status_and_stores_nothing(seed, store, nicerl3_spect, monkeypatch,
                                                                      tmp_path):
-    obs, raw = _download(seed, store, 2)
+    obs, l2 = _level2(seed, store, 2)
     monkeypatch.setenv("STAND_IN_STATUS", "218")
     with pytest.raises(RuntimeError, match=f"nicerl3-spect {obs} ended with status 218:\nno good exposure"):
-        NICER.nicer_spect(raw)
+        NICER.nicer_spect(l2)
     assert [c["argv"][0] for c in nicerl3_spect()] == [obs]
     monkeypatch.delenv("STAND_IN_STATUS")
-    assert NICER.nicer_spect(raw)["made"] is True, "the failed run stored nothing the next one could reuse"
+    assert NICER.nicer_spect(l2)["made"] is True, "the failed run stored nothing the next one could reuse"
 
 
 def test_nicer_spect_refuses_a_product_holding_no_cleaned_events_before_running(seed, store, nicerl3_spect,
                                                                                tmp_path):
-    obs, raw = _download(seed, store, 3)
-    spect = NICER.nicer_spect(raw)["record"]   # its outputs: no cleaned events
+    obs, l2 = _level2(seed, store, 3)
+    spect = NICER.nicer_spect(l2)["record"]   # its outputs: no cleaned events
     with pytest.raises(ValueError, match=f"{spect['key']} holds no cleaned event file"):
         NICER.nicer_spect(spect)
     assert len(nicerl3_spect()) == 1
+
+
+def test_nicer_spect_refuses_an_archive_download_naming_nicer_l2_before_running(seed, store, nicerl3_spect):
+    """An archive download, even one of an earlier acquire holding the archive's cleaned events, is never
+    read for a spectrum: nicer_l2 makes the level-2 product nicer_spect reads."""
+    obs, raw = _raw(seed, store, 4, cleaned=True)
+    with pytest.raises(ValueError, match=r"is an archive download: reduce it with nicer_l2 first"):
+        NICER.nicer_spect(raw)
+    assert nicerl3_spect() == []
 
 
 #: NICER 6643010101 (Cyg X-1, 2023-05): its cleaned events and filter file, the data set's files.
@@ -168,9 +328,12 @@ def test_nicer_spect_and_load_data_fit_a_real_observation_with_the_scorpeon_mode
 
     runpy.run_path(str(BOOT))   # the session an analyst REPL in envs/xspec starts with
     monkeypatch.chdir(tmp_path)
-    raw = seed(data="nicer_6643010101", paths=[f"xti/event_cl/ni{REAL}_0mpu7_cl.evt", f"auxil/ni{REAL}.mkf"],
-               bucket="nicer")["record"]
-    made = NICER.nicer_spect(raw)
+    # The data set's cleaned events and filter file stand in for a level-2 product: 6643010101's archive
+    # processing (2023) already carries what nicerl3-spect reads (FPM_SEL, SOLAR_PHI); the chain from an
+    # archive download through nicer_l2 runs in test_nicer_l2_and_nicer_spect_reduce_an_old_processing.
+    l2 = seed(data="nicer_6643010101", paths=[f"xti/event_cl/ni{REAL}_0mpu7_cl.evt", f"auxil/ni{REAL}.mkf"],
+              bucket="nicer")["record"]
+    made = NICER.nicer_spect(l2)
     assert made["obsid"] == REAL and f"xti/event_cl/ni{REAL}mpu7_bg.py" in made["files"], made
     assert "EXPOSURE: 4746.5" in made["stdout"]
 
@@ -202,7 +365,7 @@ def test_nicer_spect_and_load_data_fit_a_real_observation_with_the_scorpeon_mode
     AllData(f"2:2 {found['pha']}")
     AllData(2).response = found["rmf"]
     AllData(2).response.arf = found["arf"]
-    xspec_help.load_scorpeon(found["background"]["script"], 2, REAL)
+    xspec_help.load_scorpeon(found["background"], 2, REAL)
     assert frozen(1) == before and AllModels(2, "nxb").componentNames == AllModels(1, "nxb").componentNames
 
     indices = xspec_help.load_data({"NICER": [REAL], "STATE": "test"}, nicer=[made["record"]],
@@ -228,3 +391,38 @@ def test_nicer_spect_and_load_data_fit_a_real_observation_with_the_scorpeon_mode
     xspec_help.check_mark(indices)
     AllData.clear()
     AllModels.clear()
+
+
+#: NICER 1133010132 (GX 339-4, 2018-02, 869 s): an archive download of an old processing (V003), whose
+#: cleaned events lack FPM_SEL (nicerarf: "column INDEF not found") and whose filter file lacks SOLAR_PHI.
+OLD = "1133010132"
+
+
+@pytest.mark.slow
+@pytest.mark.data("nicer_l2_raw")
+def test_nicer_l2_and_nicer_spect_reduce_an_old_processing(seed, store, tmp_path, monkeypatch):
+    """The real nicerl2 on 1133010132's unfiltered events, housekeeping and auxil/ files (read-only) writes
+    cleaned events with the FPM_SEL extension and a filter file with SOLAR_PHI, the columns the archive's
+    old processing lacks; the real nicerl3-spect on that level-2 product then makes the SCORPEON products."""
+    from astropy.io import fits
+
+    import storelib
+
+    monkeypatch.chdir(tmp_path)
+    folder = Path(os.environ["TOOLKIT_DATA_NICER_L2_RAW"])
+    with fits.open(folder / f"auxil/ni{OLD}.mkf") as hdus:
+        assert "SOLAR_PHI" not in hdus[1].columns.names, "the premise: the archive's filter file lacks it"
+    paths = sorted(str(p.relative_to(folder)) for p in folder.rglob("*") if p.is_file())
+    raw = seed(data="nicer_l2_raw", paths=paths, bucket="nicer")["record"]
+    level2 = NICER.nicer_l2(raw)
+    assert level2["made"] is True and level2["obsid"] == OLD, level2
+    assert level2["files"] == [f"auxil/ni{OLD}.mkf", f"xti/event_cl/ni{OLD}_0mpu7_cl.evt"]
+    [made] = storelib.stage_in(level2["record"], tmp_path / "l2")
+    with fits.open(made / f"xti/event_cl/ni{OLD}_0mpu7_cl.evt") as hdus:
+        assert "FPM_SEL" in [h.name for h in hdus]
+    with fits.open(made / f"auxil/ni{OLD}.mkf") as hdus:
+        assert "SOLAR_PHI" in hdus[1].columns.names
+
+    spect = NICER.nicer_spect(level2["record"])
+    assert spect["made"] is True and spect["exit_code"] == 0 and "EXPOSURE" in spect["stdout"], spect["stdout"]
+    assert f"xti/event_cl/ni{OLD}mpu7_bg.py" in spect["files"]

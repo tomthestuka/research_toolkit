@@ -18,7 +18,9 @@ Workflow (all steps share the persistent XSPEC session):
   5. plot_fit       — save broadband spectrum+residuals PNG (one file)
      plot_iqu       — save per-DU Stokes IQU panels (one file per DU)
   6. group_pha      — pre-process PHA grouping of a stored product's file (no XSPEC session)
-  0. nicer_spect    — before load_data: a stored NICER observation's spectral products with the SCORPEON
+  0. nicer_l2       — after acquire, for NICER: the level-2 reduction (nicerl2) of an archive download,
+                      stored as the product nicer_spect takes (no session)
+     nicer_spect    — before load_data: a NICER level-2 product's spectral products with the SCORPEON
                       background model (nicerl3-spect), stored as a product load_data takes (no session)
 
 Each entry declares "returns": the role of every key it returns ("measured": computed from data;
@@ -50,8 +52,7 @@ TOOL_MANIFEST: dict = {
             "On first load XSPEC prints harmless warnings about unresolved response-file "
             "paths (arf/rmf are loaded explicitly) — ignore them. For bright sources like "
             "Cyg X-1, NuSTAR background is None by default (nustar_use_bkg) — not an error or missing "
-            "data. NICER's background is the NICER team's SCORPEON model when the product is "
-            "nicer_spect's: two background models of their own (XSPEC source 98 'sky', the X-ray sky, and "
+            "data. NICER's background is the NICER team's SCORPEON model of nicer_spect's product: two background models of their own (XSPEC source 98 'sky', the X-ray sky, and "
             "source 99 'nxb', the non-X-ray background and noise peak) attached to each NICER spectrum with their a priori values and ranges, fitted with the "
             "source model, which stays source 1; that spectrum fits with cstat (Poisson statistics, as the "
             "NICER thread advises), named in a printed line; with nicer_erange starting at or above 0.5 "
@@ -59,9 +60,7 @@ TOOL_MANIFEST: dict = {
             "above 1 keV also halo_em), named in a printed line. For a source whose counts dwarf the "
             "background, fit twice: with the SCORPEON parameters free and with them frozen at their a "
             "priori values, and report the difference in each source parameter as a background "
-            "systematic. A product of an archive download "
-            "carries the archive's own spectrum and static SCORPEON background file (xti/products/), "
-            "loaded as a background spectrum. "
+            "systematic. "
             "IXPE responses are read from the installed ixpeobssim's CALDB, at the path the "
             "spectrum's header names inside its ixpeobssim CALDB; each file read in place of the "
             "header's is named in a 'Response:' line. The spectra come from the data store: pass, for "
@@ -98,9 +97,9 @@ TOOL_MANIFEST: dict = {
                     "description": (
                         "The records of the products holding each NICER ObsID's spectrum, responses and "
                         "background, as the data catalog lists them: a list in the epoch's NICER order. "
-                        "Pass nicer_spect's product (spect/<obsid>/...: the SCORPEON background model), or "
-                        "an archive download (raw/<obsid>/...) whose xti/products/ holds the archive's own "
-                        "spectrum (a static background file). Required when the epoch has 'NICER'."
+                        "Pass nicer_spect's product (spect/<obsid>/...: the SCORPEON background model), made "
+                        "from nicer_l2's level-2 product; any other record is refused. Required when the epoch "
+                        "has 'NICER'."
                     ),
                 },
                 "nustar": {
@@ -514,37 +513,38 @@ TOOL_MANIFEST: dict = {
         "returns": {"$stdout": "log", "$products": "measured"},
     },
 
-    # ── NICER spectral products (no XSPEC session) ────────────────────────
-    "research_toolkit.xspec_utils.nicer_spect": {
+    # ── NICER level-2 reduction and spectral products (no XSPEC session) ──
+    "research_toolkit.xspec_utils.nicer_l2": {
         "module": "xspec_utils.lib.NICER",
-        "fn": "nicer_spect",
+        "fn": "nicer_l2",
         "writes": ["db"],
         "algorithm_version": "1",
         "description": (
-            "Make the NICER team's standard spectral products of one stored NICER observation with the "
-            "SCORPEON background model, and store them as a product load_data takes. Call this once per "
-            "NICER ObsID after acquire, before load_data. No XSPEC session required."
+            "Reduce one stored NICER archive download to level 2 with nicerl2, the NICER team's standard "
+            "calibration and screening, and store the cleaned events and the revised filter file as a "
+            "product nicer_spect takes. Call this once per NICER ObsID after acquire, before nicer_spect. "
+            "No XSPEC session required."
         ),
         "args_schema": {
             "type": "object",
             "description": (
-                "METHOD: runs nicerl3-spect, the NICER team's spectral pipeline, on the observation's "
-                "cleaned events and filter file with the SCORPEON background model as an XSPEC model "
-                "script (bkgmodeltype=scorpeon bkgformat=script outlang=python), every other setting "
-                "at the NICER team's default: the spectrum (optimal grouping, systematic errors and "
-                "quality flags as nicerl3-spect sets them), the target and sky ARFs, the RMF, the "
-                "background RMF and the SCORPEON background script, stored as one product of kind "
-                "spect in the nicer bucket, laid out as nicerl3-spect writes them "
-                "(xti/event_cl/ni<obsid>mpu7_sr.pha, ...).\n"
-                "ONE PRODUCT PER RECIPE: the observation's record, the HEASoft release and the NICER "
-                "calibration identify the product; when the store holds it, the call returns its record "
-                "at once ('made': false).\n"
-                "FAILS loudly, storing nothing, when the record names no NICER archive download, the "
-                "download lacks its cleaned event or filter file, or nicerl3-spect fails (its exit "
-                "status and output are in the error; status 218 means it made no usable spectrum or "
-                "response, e.g. no good exposure). An observation processed by an old NICER pipeline whose "
-                "cleaned events lack the detector-selection extension fails at the ARF step: reprocess "
-                "such data with nicerl2 first (a step outside this tool)."
+                "METHOD: runs nicerl2 on the download's unfiltered events, housekeeping and auxiliary files "
+                "with the current HEASoft and calibration, every setting at the NICER team's default, the "
+                "archive's files read-only and a working copy of its filter file revised (as nicerl2's help "
+                "does for read-only archive data). HEASARC does not reprocess old NICER data, so this "
+                "reduction, never the archive's own cleaned events, is what a NICER spectrum reads. Stores "
+                "one product of kind l2 in the nicer bucket: xti/event_cl/ni<obsid>_0mpu7_cl.evt (the "
+                "cleaned events, with their good time intervals and detector selection inside) and "
+                "auxil/ni<obsid>.mkf (the revised filter file). The ufa event files are not stored: they "
+                "serve only the 3C50 background model, which these tools do not support; NICER's background "
+                "here is SCORPEON (nicer_spect).\n"
+                "ONE PRODUCT PER RECIPE: the download's record, the HEASoft release, the NICER calibration "
+                "and the geomagnetic data identify the product; when the store holds it, the call returns "
+                "its record at once ('made': false).\n"
+                "FAILS loudly, storing nothing, when the record names no NICER archive download (an "
+                "earlier acquire's download, which lacks the unfiltered events, included: acquire again), "
+                "the download lacks its filter file, or nicerl2 fails or writes no cleaned events (its exit "
+                "status and output are in the error)."
             ),
             "properties": {
                 "raw": {
@@ -556,6 +556,54 @@ TOOL_MANIFEST: dict = {
                 },
             },
             "required": ["raw"],
+        },
+        "returns": {
+            "$stdout": "log",
+            "/obsid": "measured",
+            "/record": "measured",
+            "/made": "measured",
+            "/files": "measured",
+        },
+    },
+    "research_toolkit.xspec_utils.nicer_spect": {
+        "module": "xspec_utils.lib.NICER",
+        "fn": "nicer_spect",
+        "writes": ["db"],
+        "algorithm_version": "2",
+        "description": (
+            "Make the NICER team's standard spectral products of one NICER level-2 product with the "
+            "SCORPEON background model, and store them as a product load_data takes. Call this once per "
+            "NICER ObsID after nicer_l2, before load_data. No XSPEC session required."
+        ),
+        "args_schema": {
+            "type": "object",
+            "description": (
+                "METHOD: runs nicerl3-spect, the NICER team's spectral pipeline, on the level-2 product's "
+                "cleaned events and filter file with the SCORPEON background model as an XSPEC model "
+                "script (bkgmodeltype=scorpeon bkgformat=script outlang=python), every other setting "
+                "at the NICER team's default: the spectrum (optimal grouping, systematic errors and "
+                "quality flags as nicerl3-spect sets them), the target and sky ARFs, the RMF, the "
+                "background RMF and the SCORPEON background script, stored as one product of kind "
+                "spect in the nicer bucket, laid out as nicerl3-spect writes them "
+                "(xti/event_cl/ni<obsid>mpu7_sr.pha, ...).\n"
+                "ONE PRODUCT PER RECIPE: the level-2 product's record, the HEASoft release and the NICER "
+                "calibration identify the product; when the store holds it, the call returns its record "
+                "at once ('made': false).\n"
+                "FAILS loudly, storing nothing, when the record names an archive download (reduce it with "
+                "nicer_l2 first) or no NICER level-2 product, the product lacks its cleaned event or "
+                "filter file, or nicerl3-spect fails (its exit status and output are in the error; status "
+                "218 means it made no usable spectrum or response, e.g. no good exposure)."
+            ),
+            "properties": {
+                "l2": {
+                    "kind": "record",
+                    "description": (
+                        "The record of the NICER observation's level-2 product (its key "
+                        "l2/<obsid>/.../recipe.json), as nicer_l2 returns it or the data catalog lists it."
+                    ),
+                },
+            },
+            "required": ["l2"],
         },
         "returns": {
             "$stdout": "log",

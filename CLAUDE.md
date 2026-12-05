@@ -160,8 +160,9 @@ products and moves "current". The toolkit's side:
 - **Layout** (`storelib/README.md`): `<bucket>/<kind>/<subject>/<short hash>[.<generation>]/<file>` plus
   a `recipe.json` written last. Here bucket = the mission as HEASARC names it (`ixpe`, `nicer`,
   `nustar`), subject = the ObsID, kind = `raw` (an archive download, laid out as HEASARC's ObsID
-  folder), `pha` (IXPE Stokes spectra) or `spect` (NICER spectral products with the SCORPEON background
-  model, `xspec_utils.nicer_spect`); the root `README.md` is the briefing.
+  folder), `pha` (IXPE Stokes spectra), `l2` (NICER's level-2 reduction of a download, `nicerl2`,
+  `xspec_utils.nicer_l2`) or `spect` (NICER spectral products with the SCORPEON background model, made
+  from an `l2` product, `xspec_utils.nicer_spect`); the root `README.md` is the briefing.
 - **A product is made once per recipe** — tool (manifest key), `algorithm_version` (manifest; bump it
   when what the tool stores changes), settings, input records — through `storelib.produce`: claim,
   create-only uploads with five metadata entries, `recipe.json`, commit (or fail with the reason). A
@@ -241,7 +242,7 @@ envs/<id>/
   that is unset or absent). The authoring gate deselects `live` (it has no network), sets
   `TOOLKIT_DATA_<NAME>` for each data set its host's `test_data` names, and fails a change whose
   data test it skipped, and the launch refuses a data set no host declares. Live data sets:
-  `cygx1_ixpe`, `cygx1_nustar`. A test of the change that the gate skips or marks xfail fails it too.
+  `cygx1_ixpe`, `cygx1_nustar`, `nicer_6643010101`, `nicer_l2_raw`. A test of the change that the gate skips or marks xfail fails it too.
 - **Mission data** is in the data store (§6), named by records; a tool writes only what its class
   allows (§6): artifacts under its output argument, store products through `storelib.produce`,
   scratch in its working folder. A test taking the root conftest's `store` fixture reaches a throwaway
@@ -342,3 +343,6 @@ envs/<id>/
   and the archive put them).
 - 2026-11-30 — §6b: `envs/xspec/boot.py` switches XSPEC's analytic fit gradient off (`DISABLE_ANALYTIC_GRAD`;
   main's investigation of the SCORPEON fit on NICER 6643010101).
+- 2026-12-05 — §6: kind `l2` (NICER's level-2 reduction by `xspec_utils.nicer_l2`; user ruling: download
+  and reduction are separate steps, a NICER spectrum reads the level-2 product, never the archive's
+  cleaned files).
