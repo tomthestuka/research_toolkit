@@ -9,11 +9,12 @@ human-half in `lib/`.
 Given `(obsid, mission)`, download the observation from the HEASARC archive and store it, through
 [`storelib`](../storelib/README.md), as the product `raw/<obsid>/<short hash>/` in the mission's bucket
 of the store the process's keys reach (`storelib.store_name()`, `TOOLKIT_STORE`): the ObsID folder's files at their paths in that folder (`event_l2/...`,
-`xti/event_cl/...`), beside the product's `recipe.json`. For every mission only what its analysis reads
+`xti/event_uf/...`), beside the product's `recipe.json`. For every mission only what its analysis reads
 is fetched and stored (below): IXPE `event_l2/`, `auxil/`, a README, the `hk/` attitude and orbit files;
-NICER the cleaned events of `xti/event_cl/`, `auxil/`, `xti/products/`; NuSTAR `event_cl/`, `auxil/`, the `hk/` FPM and OBEB
+NICER what `nicerl2` reads, `xti/event_uf/`, `xti/hk/`, `auxil/` (its reduction is `xspec_utils.nicer_l2`'s); NuSTAR `event_cl/`, `auxil/`, the `hk/` FPM and OBEB
 housekeeping. Each file is streamed to disk, one block in memory at a time. The result names the
-product's record, which the analysis tools take, and the record of its level-2 event.
+product's record, which the analysis tools take, and the record of its representative event file
+(`events`: the level-2 event of IXPE and NuSTAR, MPU 0's unfiltered events of NICER).
 
 ## Architecture
 
@@ -32,7 +33,7 @@ every line — no guessing").
 - **`skills/__init__.py`** — `TOOL_MANIFEST` (pure data; no astroquery import) wrapping `acquire`,
   declaring `writes: ["db"]`, `algorithm_version` and `returns`: `/obsid` and `/mission` echo the
   arguments, `/*/bucket` echoes `mission`, `/*/store` is constant (the store the process's keys reach),
-  `/record`, `/level2_evt`, `/downloaded`, `/locked`, `/archive`, `/files`, `/days_until_public` and
+  `/record`, `/events`, `/downloaded`, `/locked`, `/archive`, `/files`, `/days_until_public` and
   `/note` are measured, and `$stdout` is a log (it prints only with `chatter`, which the tool never
   passes). `timeout_s` shapes no result, so it declares no default.
 - **`tool_config.yaml`** — the call timeout ceiling (`acquire`: 18000 s, the download's 4 h plus an hour
@@ -50,8 +51,8 @@ Facts the live runs pinned down (don't "fix" them back):
   column `locate_data` needs, and the row's archive state (below).
 - **Fresh archive event files are gzipped** (`*.evt.gz` / `*.fits.gz`); **acquire gunzips the
   downloaded files** (`heasarc.gunzip_tree`, one block at a time), so downstream reduction operates on
-  plain files and the stored level-2 event is the decompressed file. The level-2 matchers stay
-  gz-tolerant.
+  plain files and the stored event file is the decompressed file. The representative-event matchers
+  (`MissionProfile.events`) stay gz-tolerant.
 - **The archive's link names the mission.** `archive_path` reads the mission folder and tree from the
   first `access_url` `locate_data` returns (`.../FTP/<mission>/<tree>/<obsid>/`; checked 2026-11-04:
   `ixpe/data/obs/01/01002901/`, `nicer/data/obs/2022_02/4690010101/`,
@@ -74,20 +75,22 @@ Facts the live runs pinned down (don't "fix" them back):
     2026-11-29), read with the standard library (`heasarc.list_folder`, `heasarc._get` the test seam)
     whatever the download host; only folders a pattern can reach are listed (`select`). A pattern
     matches segment by segment (`heasarc.matches`: `event_l2/*` never matches `event_l2/sub/x`).
-- **NICER fetches what a SCORPEON reduction from the cleaned events reads** (user rulings 2026-11-30;
-  `heasarc.NICER_FETCH`): `xti/event_cl/*_cl.evt*`, `auxil/*` and the archive's own `nicerl3-spect`
-  products `xti/products/*` when present (spectrum, responses, sky ARF and a SCORPEON background file).
-  `nicerl3-spect` reads `clfile` (`$CLDIR/ni$OBSID_0mpu7_cl.evt`) and `mkfile`
-  (`$INDIR/auxil/ni$OBSID.mkf`); its `ufafile` (`$CLDIR/ni$OBSID_0mpu7_ufa.evt`) "is required for the
-  3c50 background model but not the SCORPEON or space weather background models"
-  ([help](https://heasarc.gsfc.nasa.gov/docs/software/lheasoft/help/nicerl3-spect.html)), and the
-  toolkit's NICER background is SCORPEON, so the ufa events are not fetched;
-  `nicerarf` takes the attitude as `attfile`, "the filter file or a NICER niNNNNNNNNNN.att file"
-  ([help](https://heasarc.gsfc.nasa.gov/docs/software/lheasoft/help/nicerarf.html)); `barycorr` takes
-  `auxil/ni<obsid>.orb`. `xti/event_uf/` and `xti/hk/` (read only by `nicerl2` to re-screen) and `log/`
-  stay in the archive. Needed (`NICER_NEED`): the cleaned event, the filter and the attitude file. Without
-  the ufa events, the bulk of a bright observation (2.15 of 3.56 GB for 6643010101), 6643010101 transfers
-  1.4 GB and stores 2.3 GB gunzipped (production acquire, 2026-11-30: 14 files, `raw/6643010101/44c8810b`).
+- **NICER fetches what its level-2 reduction reads** (user ruling 2026-12-05: download and reduction are
+  separate steps; `heasarc.NICER_FETCH`): `xti/event_uf/*`, `xti/hk/*`, `auxil/*`. HEASARC does not
+  reprocess old NICER data ("improvements are not regularly applied to old data in the archive ... it is
+  always recommended to run nicerl2 on fresh data that you obtain from the NICER archive",
+  [NICER thread](https://heasarc.gsfc.nasa.gov/docs/nicer/analysis_threads/nicerl2/)): an old
+  processing's cleaned events lack the `FPM_SEL` extension `nicerarf` reads and its filter file the
+  `SOLAR_PHI` column SCORPEON reads (1200120103, 1133010132, 2026-12-04), so `xspec_utils.nicer_l2` runs
+  `nicerl2` on this download and every NICER spectrum reads its level-2 product. `nicerl2` expects
+  "uncalibrated event files in $INDIR/xti/event_uf; MPU housekeeping data in $INDIR/xti/hk; and auxiliary
+  files in $INDIR/auxil/" and reads `mkfile` (`$INDIR/auxil/ni$OBSID.mkf`), `orbfile`
+  (`$INDIR/auxil/ni$OBSID.orb`) and `attfile` (`$INDIR/auxil/ni$OBSID.att`)
+  ([help](https://heasarc.gsfc.nasa.gov/lheasoft/ftools/headas/nicerl2.html)); `nicerarf` later takes the
+  attitude and `barycorr` the orbit file. The archive's own reduction, `xti/event_cl/` (cleaned and ufa
+  events) and `xti/products/`, and `log/` stay in the archive. Needed (`NICER_NEED`): an unfiltered event
+  file, a housekeeping file, the filter, attitude and orbit files. 2587020105 (the longest NICER exposure)
+  selects 3.27 GB (3.16 of unfiltered events), 6643010101 1.64 GB (compressed, 2026-12-04).
 - **NuSTAR fetches what `nuproducts` reads** (user ruling 2026-11-30; `heasarc.NUSTAR_FETCH`):
   `event_cl/*`, `auxil/*`, `hk/*_fpm.hk*`, `hk/*_obeb.hk*`. By default `nuproducts` reads from its input
   directory the cleaned event `<stem><A|B>01_cl.evt`, `hkfile` `<stem><A|B>_fpm.hk`, `optaxisfile`
@@ -101,9 +104,9 @@ Facts the live runs pinned down (don't "fix" them back):
   (`NUSTAR_NEED`): both modules' 01 cleaned events, FPM housekeeping, optical-axis and DET1 files, the
   mast aspect and the attitude file (present in 10002008001, 30702017002, 80902318002).
 - **Selected vs whole folder** (compressed, as the archive serves it; listings of 2026-11-30): IXPE
-  01002901 1.58 of 9.15 GB; NICER 4690010101 0.11 of 0.41, 6643010101 3.56 of 5.19 (1.41 without the ufa events, since
-  `algorithm_version` 4), 2587020105 (the
-  longest NICER exposure) 8.04 of 11.22; NuSTAR 30702017002 2.03 of 4.31, 80902318002 1.92 of 4.09,
+  01002901 1.58 of 9.15 GB; NICER (until `algorithm_version` 5, the cleaned events: 4690010101 0.11 of 0.41,
+  6643010101 3.56 of 5.19, 1.41 without the ufa events, 2587020105 8.04 of 11.22; since 5, what `nicerl2`
+  reads: 6643010101 1.64, 2587020105 3.27, 2026-12-04); NuSTAR 30702017002 2.03 of 4.31, 80902318002 1.92 of 4.09,
   10002008001 0.41 of 1.06.
 - **The download** streams each selected file from the host asked for, one 1 MiB block in memory at a
   time, to `<path>.part`, renamed once complete: an HTTP answer must state its `Content-Length` and
@@ -146,14 +149,15 @@ from heasarc_utils.lib.heasarc_help import acquire
 acquire("01002901", "ixpe")
 # -> {"obsid", "mission", "record": {"store": "db", "bucket": "ixpe",
 #     "key": "raw/01002901/<short hash>/recipe.json", "version_id": ...},
-#     "level2_evt": {... "key": "raw/01002901/<short hash>/event_l2/ixpe01002901_det1_evt2_v01.fits"},
+#     "events": {... "key": "raw/01002901/<short hash>/event_l2/ixpe01002901_det1_evt2_v01.fits"},
 #     "downloaded": True, "locked": False, "archive": {...}, "files": <n>}
 
 acquire("2587020105", "nicer", host="aws")   # the S3 copy, over HTTPS
 ```
 
 Signature: `acquire(obsid, mission, *, host=None, chatter=False, timeout_s=heasarc.TIMEOUT_S)`. The
-process holds the unit's store keys (the runtime sets them); `TOOL`, `ALGORITHM_VERSION` (`"4"`: NICER without the ufa events; `"3"`: every
+process holds the unit's store keys (the runtime sets them); `TOOL`, `ALGORITHM_VERSION` (`"5"`: NICER what `nicerl2` reads, the result's `events` key;
+`"4"`: NICER without the ufa events; `"3"`: every
 mission stores its analysis selection; `"2"` was IXPE's alone), `KIND` (`"raw"`) are the recipe's names.
 The version is the tool's, so the bump makes a new recipe for every mission: an observation stored under
 an earlier version is downloaded once more (an IXPE one: the same files).
@@ -174,7 +178,7 @@ an earlier version is downloaded once more (an IXPE one: the same files).
   `processing_date` (the archive state identifies a download), an archive folder other than the
   mission's, an archive folder lacking a file the mission's analysis needs (before any transfer), a
   transfer that fails, stops short of its length, stalls or outlasts `timeout_s`, a download that does
-  not yield the expected level-2 file, a download whose level-2
+  not yield the expected representative event file, a download whose representative event file's
   header states another processing than the row (its `SOFTVER` differs from `software_version`, or its
   `CALDBVER` from a named `caldb_version`: the archive lags its catalog, seen for IXPE 01250101, row 1.11
   and files 1.5; `heasarc.state_mismatch`), or a public observation the
@@ -187,12 +191,13 @@ an earlier version is downloaded once more (an IXPE one: the same files).
   with no byte for `heasarc.STALL_S` (300 s) fails sooner. The call ceiling is 18000 s, so a value above
   ~16000 is cut short by it.
 
-Shipped missions and the level-2 representative each checks (a path below the ObsID folder):
+Shipped missions and the representative event file each checks (`MissionProfile.events`; a path below the
+ObsID folder):
 
-| mission (HEASARC's folder = bucket) | master table | level-2 file | fetched |
+| mission (HEASARC's folder = bucket) | master table | representative event file | fetched |
 |---|---|---|---|
 | ixpe | `ixmaster` | `event_l2/ixpe<obsid>_det1_evt2_v0N.fits` | `IXPE_FETCH` (needs `IXPE_NEED`) |
-| nicer | `nicermastr` | `xti/event_cl/*mpu7_cl.evt` | `NICER_FETCH` (needs `NICER_NEED`) |
+| nicer | `nicermastr` | `xti/event_uf/ni<obsid>_0mpu0_uf.evt` (the lowest MPU) | `NICER_FETCH` (needs `NICER_NEED`) |
 | nustar | `numaster` | `event_cl/nu<obsid>A01_cl.evt` | `NUSTAR_FETCH` (needs `NUSTAR_NEED`) |
 
 ## Adding a mission
@@ -222,9 +227,9 @@ MAXI is on HEASARC (`maximaster`), but `locate_data` returns no link for its row
 ## Dependencies
 
 - `astroquery` (≥ 0.4.x; pulls `pyvo`) + `astropy` — imported lazily, only to resolve an ObsID and
-  read a level-2 header; the transfers use the standard library (`urllib`).
+  read an event file's header; the transfers use the standard library (`urllib`).
 - `storelib` (same repo) — the store; `envs/archive/` holds its clients.
-- Used by `catalog_utils` (the mission profiles find a raw product's level-2 event).
+- Used by `catalog_utils` (the mission profiles find a raw product's representative event file).
 - Does **not** import `auto_research`.
 
 ## Tests
@@ -357,3 +362,12 @@ only) check the selection of 01002901, 6643010101 and 30702017002 on the real ar
   help); `ALGORITHM_VERSION` and the manifest's `algorithm_version` "4" (main's ruling: every mission's
   download is a new recipe once). Tests: the NICER fixture holds 6643010101's whole `xti/products/`
   listing, the selection 14 files, no ufa; the live listing asserts the cleaned event alone.
+- 2026-12-05 — User ruling (download and reduction are separate steps): `NICER_FETCH` takes what `nicerl2`
+  reads, `xti/event_uf/*`, `xti/hk/*`, `auxil/*`, never the archive's cleaned events or `xti/products/`
+  (HEASARC does not reprocess old NICER data; `xspec_utils.nicer_l2` reduces the download); `NICER_NEED` an
+  unfiltered event, a housekeeping file, the filter, attitude and orbit files. Main's ruling 4: the
+  representative is `MissionProfile.events` and the result's key `events` for every mission (`level2_evt`
+  retired; NICER's is MPU 0's unfiltered events, whose header carries the archive's `SOFTVER`/`CALDBVER`);
+  `ALGORITHM_VERSION` "5" once for both. Tests: the NICER fixture's selection is 18 files (7 unfiltered
+  events, 7 housekeeping, 4 auxil), a fast test of the selection on 6643010101's listing, the live
+  listing asserts every MPU's unfiltered events and housekeeping.

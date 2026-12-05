@@ -138,7 +138,9 @@ def data_catalog(mission=None, kind=None, subject=None) -> str:
     the subject (the ObsID), the kind, its state (``current`` when the catalog's pointer names it;
     ``verified`` once the runtime has checked its bytes; ``committed`` before that), and its record as
     JSON, which a tool reading the product takes. A raw download adds the observed source as its
-    level-2 event's header names it, and the mark LOCKED, NOT USABLE when that event is encrypted.
+    representative event file's header names it (``heasarc.MissionProfile.events``: the level-2 event of
+    IXPE and NuSTAR, MPU 0's unfiltered events of NICER), and the mark LOCKED, NOT USABLE when that file is
+    encrypted.
     ``mission``, ``kind`` and ``subject`` keep the products of that bucket, kind or subject.
     """
     from heasarc_utils.lib import heasarc
@@ -158,14 +160,14 @@ def data_catalog(mission=None, kind=None, subject=None) -> str:
         profile = heasarc.MISSIONS.get(bkt)
         if kind_ == "raw" and profile is not None:
             try:
-                level2 = profile.level2(sorted(files), subject_)
+                events = profile.events(sorted(files), subject_)
             except heasarc.HeasarcError:
-                level2 = None
-            if level2 is not None:
-                locked = heasarc.is_locked(level2)
+                events = None
+            if events is not None:
+                locked = heasarc.is_locked(events)
                 if not locked:
-                    name = _source_name(s3, {"store": store, "bucket": bkt, "key": f"{folder}/{level2}",
-                                             "version_id": files[level2]})
+                    name = _source_name(s3, {"store": store, "bucket": bkt, "key": f"{folder}/{events}",
+                                             "version_id": files[events]})
         status = "current" if is_current else state
         line = (f"- {subject_}{f' ({name})' if name else ''} {kind_} [{status}, {len(files)} files]: "
                 f"record {json.dumps(record)}")
