@@ -16,7 +16,7 @@ TOOL_MANIFEST = {
         "module": "heasarc_utils.lib.heasarc_help",
         "fn": "acquire",
         "writes": ["db"],
-        "algorithm_version": "4",
+        "algorithm_version": "5",
         "description": (
             "Acquire (download) HEASARC archive data for one IXPE, NICER or NuSTAR observation into "
             "the data store, and return its record. Call this when the data catalog lists no raw "
@@ -29,18 +29,19 @@ TOOL_MANIFEST = {
                 "path), downloads the files of the observation an analysis reads, one at a time, and "
                 "stores them as one product of kind raw in the "
                 "mission's bucket, its files laid out as the ObsID folder of HEASARC's archive "
-                "(event_l2/..., xti/event_cl/..., event_cl/...). The result names the product's "
-                "'record' (pass it to tools that read the observation), the 'level2_evt' record of its "
-                "level-2 event, and 'downloaded'.\n"
+                "(event_l2/..., xti/event_uf/..., event_cl/...). The result names the product's "
+                "'record' (pass it to tools that read the observation), the 'events' record of its "
+                "representative event file (IXPE and NuSTAR: the level-2 event; NICER: MPU 0's unfiltered "
+                "events), and 'downloaded'.\n"
                 "WHAT IS STORED: for IXPE, what a level-2 analysis reads: event_l2/ (all three detector "
                 "units), auxil/, the observation's README when it has one, and from hk/ only the Level-1 "
                 "attitude files hk/*_det1_att_*, *_det2_att_*, *_det3_att_* (ixpecalcarf's attfiles) and the orbit "
                 "files hk/*_all_orb_* (barycorr's orbitfiles); "
-                "the rest (event_l1/, the other hk/ files) stays in the archive. For NICER, what nicerl3 "
-                "and nicerarf read: the cleaned events of xti/event_cl/ (not the ufa events, which only "
-                "the 3C50 background model reads), auxil/ (filter, attitude and orbit files) and the archive's own "
-                "xti/products/ when it has them; the unfiltered events and hk files only nicerl2 reads stay "
-                "in the archive. For NuSTAR, what nuproducts reads: event_cl/ (every mode's cleaned "
+                "the rest (event_l1/, the other hk/ files) stays in the archive. For NICER, what the level-2 "
+                "reduction nicerl2 reads: the unfiltered events of xti/event_uf/ and the housekeeping of "
+                "xti/hk/ for every MPU, and auxil/ (filter, attitude, orbit and catalog files); the archive's "
+                "own cleaned events (xti/event_cl/) and products (xti/products/) stay in the archive, since "
+                "HEASARC does not reprocess old NICER data. Reduce a NICER download with nicer_l2 next. For NuSTAR, what nuproducts reads: event_cl/ (every mode's cleaned "
                 "events, the optical-axis, DET1, mast, PSD and attorb files), auxil/ (attitude and orbit) "
                 "and from hk/ the FPM and OBEB housekeeping files; event_uf/ and the other hk/ files stay "
                 "in the archive.\n"
@@ -56,17 +57,17 @@ TOOL_MANIFEST = {
                 "claim ends; work on other data meanwhile and call again after that time.\n"
                 "SUPPORTED MISSIONS: ixpe, nicer, nustar.\n"
                 "TIMEOUTS: the whole download has 'timeout_s' seconds (default 14400, 4 h: the largest "
-                "selection, about 8 GB, at 1 MB/s with room to spare); a transfer with no byte for 5 "
+                "selection seen, about 3.3 GB, at 1 MB/s with room to spare); a transfer with no byte for 5 "
                 "minutes fails at once (call again later). The call itself ends after 5 h, so a "
                 "'timeout_s' above 16000 is cut short by it.\n"
                 "FAILS loudly, storing nothing, when the ObsID is absent from the archive, the archive "
                 "states no processing date for it, the archive's folder lacks a file the analysis needs "
-                "(IXPE: each detector unit's level-2 event and attitude file, an orbit file; NICER: the "
-                "cleaned event, filter and attitude files; NuSTAR: each module's 01 cleaned event, "
+                "(IXPE: each detector unit's level-2 event and attitude file, an orbit file; NICER: an unfiltered "
+                "event file, a housekeeping file, the filter, attitude and orbit files; NuSTAR: each module's 01 cleaned event, "
                 "housekeeping, optical-axis and DET1 files, the mast aspect and attitude files), a "
-                "transfer fails, stalls or runs out of 'timeout_s', the download yields no level-2 file, "
-                "the archive still "
-                "serves an older processing than its catalog names (the level-2 header's SOFTVER or CALDBVER "
+                "transfer fails, stalls or runs out of 'timeout_s', the download yields no representative event "
+                "file, the archive still "
+                "serves an older processing than its catalog names (that file's header SOFTVER or CALDBVER "
                 "differs from the row; call again later), or a public observation is still served "
                 "encrypted (call again later)."
             ),
@@ -113,7 +114,7 @@ TOOL_MANIFEST = {
             "/obsid": {"role": "echo", "of": "obsid"},
             "/mission": {"role": "echo", "of": "mission"},
             "/record": "measured",
-            "/level2_evt": "measured",
+            "/events": "measured",
             "/*/bucket": {"role": "echo", "of": "mission"},
             "/*/store": "constant",
             "/downloaded": "measured",

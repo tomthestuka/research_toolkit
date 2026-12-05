@@ -7,9 +7,9 @@ The **data-catalog read**: what the data store holds, each product with the reco
 
 `data_catalog` lists the products the store's catalog holds, so an analyst acquires only what is
 missing and passes the right records to the analysis tools. One line per product: its ObsID (the
-subject), the observed source as a raw download's level-2 event header names it, its kind, its state
+subject), the observed source as a raw download's representative event file's header names it, its kind, its state
 (`current`, `verified` or `committed`), its file count and its record; the mark **LOCKED, NOT
-USABLE** for a download whose level-2 event is GPG-encrypted (an observation still in its proprietary
+USABLE** for a download whose representative event file is GPG-encrypted (an observation still in its proprietary
 period).
 
 ## Architecture
@@ -17,8 +17,10 @@ period).
 - **`lib/catalog_read.py`** — one catalog query (the unit's own Postgres login, libpq `PG*`) and the
   listing. Per (bucket, kind, subject), the catalog's key of the current pointer, it lists the current
   product and every committed or verified product claimed after it, newest first, grouped by bucket
-  (the mission). A raw download's level-2 event is
-  found among its files by `heasarc_utils`' mission profiles; its source name is read from the first
+  (the mission). A raw download's representative event file (the level-2 event of IXPE and NuSTAR,
+  MPU 0's unfiltered events of NICER) is found among its files by `heasarc_utils`' mission profiles
+  (`MissionProfile.events`); a NICER download of an earlier acquire version, which holds no unfiltered
+  events, is listed without a source name; its source name is read from the first
   two FITS headers by one version-pinned ranged GET (`storelib.client`), and only a name of printable
   characters outside the listing's own punctuation is shown, so header bytes cannot forge a line.
 - **`skills/__init__.py`** — `TOOL_MANIFEST` (pure data) wrapping `data_catalog`; it declares
@@ -56,3 +58,6 @@ period).
 - 2026-11-28 — The manifest declares `"returns": "navigation"` (auto_research value boxes, row 2).
 - 2026-11-28 — The level-2 header read goes through `storelib.read_range` (the record's version), not
   an S3 call of its own.
+- 2026-12-05 — The source name is read from the raw download's representative event file
+  (`heasarc_utils`' `MissionProfile.events`, renamed from `level2`; NICER: MPU 0's unfiltered events since
+  acquire's version 5).

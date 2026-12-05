@@ -17,11 +17,12 @@ import storelib
 from heasarc_utils.lib import heasarc
 from heasarc_utils.lib.heasarc_help import ALGORITHM_VERSION, KIND, LEASE_S, TOOL, acquire
 
-# The level-2 file each mission's download holds, below its ObsID folder. Archive files are gzipped;
-# acquire gunzips them, so the stored file is the plain twin (``_plain``).
-LEVEL2_REL = {
+# The representative event file each mission's download holds, below its ObsID folder: the level-2 event
+# of IXPE and NuSTAR, MPU 0's unfiltered events of NICER (its download holds what nicerl2 reads). Archive
+# files are gzipped; acquire gunzips them, so the stored file is the plain twin (``_plain``).
+EVENTS_REL = {
     "ixpe": "event_l2/ixpe{obsid}_det1_evt2_v01.fits.gz",
-    "nicer": "xti/event_cl/ni{obsid}_0mpu7_cl.evt.gz",
+    "nicer": "xti/event_uf/ni{obsid}_0mpu0_uf.evt.gz",
     "nustar": "event_cl/nu{obsid}A01_cl.evt.gz",
 }
 OBSID = {"ixpe": "01002901", "nicer": "4690010101", "nustar": "30702017002"}
@@ -34,15 +35,17 @@ IXPE_LOCKED_REL = "event_l2/ixpe{obsid}_det1_evt2_v03.fits.gz" + heasarc.LOCK_SU
 IXPE_REST = [*(f"event_l2/ixpe{{obsid}}_det{n}_evt2_v01.fits.gz" for n in (2, 3)),
             *(f"hk/ixpe{{obsid}}_det{n}_att_v03.fits.gz" for n in (1, 2, 3)), "hk/ixpe{obsid}_all_orb_v03.fits.gz"]
 IXPE_REST_LOCKED = [rel + heasarc.LOCK_SUFFIX for rel in IXPE_REST]
-# The filter and attitude files a NICER download must hold besides its cleaned event.
-NICER_REST = ["auxil/ni{obsid}.mkf.gz", "auxil/ni{obsid}.att.gz"]
+# What a NICER download must hold besides MPU 0's unfiltered events: housekeeping, the filter, attitude and
+# orbit files (nicerl2's inputs).
+NICER_REST = ["xti/hk/ni{obsid}_0mpu0.hk.gz", "auxil/ni{obsid}.mkf.gz", "auxil/ni{obsid}.att.gz",
+              "auxil/ni{obsid}.orb.gz"]
 # The files a NuSTAR download must hold besides FPMA's cleaned event.
 NUSTAR_REST = ["event_cl/nu{obsid}B01_cl.evt.gz", "event_cl/nu{obsid}_mast.fits.gz", "auxil/nu{obsid}_att.fits.gz",
                *(f"event_cl/nu{{obsid}}{m}_{kind}.fits.gz" for m in "AB" for kind in ("oa", "det1")),
                *(f"hk/nu{{obsid}}{m}_fpm.hk.gz" for m in "AB")]
 # What a fake archive serves for a mission when a test names no files: what its analysis needs.
-DEFAULT_FILES = {"ixpe": [LEVEL2_REL["ixpe"], *IXPE_REST], "nicer": [LEVEL2_REL["nicer"], *NICER_REST],
-                 "nustar": [LEVEL2_REL["nustar"], *NUSTAR_REST]}
+DEFAULT_FILES = {"ixpe": [EVENTS_REL["ixpe"], *IXPE_REST], "nicer": [EVENTS_REL["nicer"], *NICER_REST],
+                 "nustar": [EVENTS_REL["nustar"], *NUSTAR_REST]}
 # The ObsID folder HEASARC serves for IXPE 01002901 (its folder index, 2026-11-29), README added.
 IXPE_ARCHIVE = [
     *(f"event_l1/ixpe{{obsid}}_det{n}_evt1_v02.fits.gz" for n in (1, 2, 3)),
@@ -85,15 +88,14 @@ ARCHIVE = {"ixpe": IXPE_ARCHIVE, "nicer": NICER_ARCHIVE, "nustar": NUSTAR_ARCHIV
 
 def _wanted(mission, files):
     """The files of an ObsID folder a mission's analysis reads, by hand from the brief's rules (not from the
-    engine's patterns): IXPE event_l2/, auxil/, README, the attitude and orbit files; NICER the cleaned events
-    of xti/event_cl/ (no ufa events: SCORPEON, not 3C50), auxil/, xti/products/; NuSTAR event_cl/, auxil/,
-    the FPM and OBEB housekeeping."""
+    engine's patterns): IXPE event_l2/, auxil/, README, the attitude and orbit files; NICER what nicerl2
+    reads: xti/event_uf/, xti/hk/, auxil/ (never the archive's cleaned events or products); NuSTAR event_cl/,
+    auxil/, the FPM and OBEB housekeeping."""
     def keep(r):
         if mission == "ixpe":
             return r.startswith(("event_l2/", "auxil/")) or r == "README" or "_att_" in r or "_all_orb_" in r
         if mission == "nicer":
-            return (r.startswith(("auxil/", "xti/products/"))
-                    or (r.startswith("xti/event_cl/") and "_cl.evt" in r))
+            return r.startswith(("auxil/", "xti/event_uf/", "xti/hk/"))
         return r.startswith(("event_cl/", "auxil/")) or r.endswith(("_fpm.hk.gz", "_obeb.hk.gz"))
     return sorted(r for r in files if keep(r))
 
@@ -271,8 +273,8 @@ def test_acquire_stores_the_observation_as_a_raw_product(archive, tmp_path, miss
     assert summary["downloaded"] is True and summary["locked"] is False and summary["files"] == len(served)
     assert record["store"] == storelib.store_name() and record["bucket"] == mission
     assert PurePosixPath(record["key"]).parts[:2] == (KIND, obsid) and record["key"].endswith("/recipe.json")
-    level2 = _plain(LEVEL2_REL[mission].format(obsid=obsid))
-    assert summary["level2_evt"]["key"] == f"{storelib.product_folder(record)}/{level2}"
+    level2 = _plain(EVENTS_REL[mission].format(obsid=obsid))
+    assert summary["events"]["key"] == f"{storelib.product_folder(record)}/{level2}"
     [folder] = storelib.stage_in(record, tmp_path / "in")
     assert (folder / level2).read_bytes() == _fits(), "the stored event is the gunzipped file"
     assert sorted(str(p.relative_to(folder)) for p in folder.rglob("*") if p.is_file()) == sorted(
@@ -426,7 +428,7 @@ def test_the_manifest_declares_the_role_of_what_acquire_returns():
     # but its bucket is the mission given and its store the process's.
     assert returns["/obsid"] == {"role": "echo", "of": "obsid"} and returns["/record"] == "measured"
     assert returns["/*/bucket"] == {"role": "echo", "of": "mission"} and returns["/*/store"] == "constant"
-    assert _declared_keys() >= {"obsid", "mission", "record", "level2_evt", "downloaded", "locked", "archive",
+    assert _declared_keys() >= {"obsid", "mission", "record", "events", "downloaded", "locked", "archive",
                                 "files", "days_until_public", "note"}
 
 
@@ -438,7 +440,7 @@ def test_the_manifest_names_the_tool_its_version_and_its_store():
     schema = entry["args_schema"]
     assert schema["properties"]["timeout_s"]["type"] == "number"
     assert "14400" in schema["properties"]["timeout_s"]["description"] and "14400" in schema["description"]
-    assert ALGORITHM_VERSION == "4"
+    assert ALGORITHM_VERSION == "5"
     assert schema["required"] == ["obsid", "mission"]
 
 
@@ -455,7 +457,7 @@ def test_an_encrypted_download_is_stored_locked_and_not_fetched_again_until_publ
     first = acquire(obsid, "ixpe")
     fetched = len(downloads)
     assert first["locked"] is True and first["downloaded"] is True and "proprietary" in first["note"]
-    assert first["level2_evt"]["key"].endswith(".fits.gz.gpg") and 71 <= first["days_until_public"] <= 73
+    assert first["events"]["key"].endswith(".fits.gz.gpg") and 71 <= first["days_until_public"] <= 73
     assert set(first) <= _declared_keys(), "every returned key declares its role"
 
     again = acquire(obsid, "ixpe")
@@ -489,19 +491,19 @@ def test_an_archive_row_without_a_processing_date_is_refused_before_any_claim(ar
 def test_a_decrypted_copy_wins_over_its_encrypted_twin(archive):
     obsid = "04004001"
     archive("ixpe", obsid, tree="data/obs/04",
-            files=[IXPE_LOCKED_REL, LEVEL2_REL["ixpe"].replace("v01", "v03"), *IXPE_REST])
+            files=[IXPE_LOCKED_REL, EVENTS_REL["ixpe"].replace("v01", "v03"), *IXPE_REST])
     summary = acquire(obsid, "ixpe")
-    assert summary["locked"] is False and not heasarc.is_locked(summary["level2_evt"]["key"])
+    assert summary["locked"] is False and not heasarc.is_locked(summary["events"]["key"])
 
 
 def test_a_mission_profile_is_all_a_mission_needs(archive, monkeypatch):
     obsid = "999"
     monkeypatch.setitem(heasarc.MISSIONS, "ixpe", heasarc.MissionProfile(
-        catalog="newmaster", level2=lambda paths, oid: heasarc._one(paths, oid, "data", "evt.fits", "event"),
+        catalog="newmaster", events=lambda paths, oid: heasarc._one(paths, oid, "data", "evt.fits", "event"),
         fetch=("data/*",)))
     archive("ixpe", obsid, files=["data/evt.fits"], tree="data/obs")
     summary = acquire(obsid, "ixpe")
-    assert summary["level2_evt"]["key"].endswith("/data/evt.fits")
+    assert summary["events"]["key"].endswith("/data/evt.fits")
 
 
 # ── the archive's answers (no store) ─────────────────────────────────────
@@ -527,13 +529,13 @@ def test_the_archive_state_reads_the_row_and_leaves_blanks_empty():
 @pytest.mark.parametrize("mission, paths, found", [
     ("ixpe", ["event_l2/ixpe01002901_det1_evt2_v01_rej.fits", "event_l2/ixpe01002901_det1_evt2_v02.fits"],
      "event_l2/ixpe01002901_det1_evt2_v02.fits"),
-    ("nicer", ["xti/event_cl/ni4690010101_0mpu7_cl.evt.gpg", "xti/event_cl/ni4690010101_0mpu7_cl.evt"],
-     "xti/event_cl/ni4690010101_0mpu7_cl.evt"),
+    ("nicer", ["xti/event_uf/ni4690010101_0mpu1_uf.evt", "xti/event_uf/ni4690010101_0mpu0_uf.evt.gpg",
+               "xti/event_uf/ni4690010101_0mpu0_uf.evt"], "xti/event_uf/ni4690010101_0mpu0_uf.evt"),
     ("nustar", ["event_cl/sub/nu30702017002A01_cl.evt", "event_cl/nu30702017002A01_cl.evt.gz"],
      "event_cl/nu30702017002A01_cl.evt.gz"),
 ])
-def test_each_mission_names_its_level2_event_among_the_files(mission, paths, found):
-    assert heasarc.MISSIONS[mission].level2(paths, OBSID[mission]) == found
+def test_each_mission_names_its_representative_event_among_the_files(mission, paths, found):
+    assert heasarc.MISSIONS[mission].events(paths, OBSID[mission]) == found
 
 
 # ── what each mission's download fetches (user rulings 2026-11-29 "L2 only", 2026-11-30) ─────
@@ -544,7 +546,7 @@ def test_each_mission_names_its_level2_event_among_the_files(mission, paths, fou
 def test_a_download_fetches_only_what_the_missions_analysis_reads(archive, tmp_path, mission, host):
     """Of the ObsID folder the archive serves (its real file names), acquire streams and stores only the
     files the mission's analysis reads, each opened once on the host asked for; folders no pattern reaches
-    (IXPE event_l1/, NICER xti/event_uf/ and xti/hk/, NuSTAR event_uf/) are never listed."""
+    (IXPE event_l1/, NICER xti/event_cl/, xti/products/ and log/, NuSTAR event_uf/) are never listed."""
     obsid = {"ixpe": "01002901", "nicer": "6643010101", "nustar": "30702017002"}[mission]
     requested, listed = [], []
     archive(mission, obsid, files=ARCHIVE[mission], requested=requested, listed=listed,
@@ -552,20 +554,36 @@ def test_a_download_fetches_only_what_the_missions_analysis_reads(archive, tmp_p
     summary = acquire(obsid, mission, host=host)
 
     wanted = _wanted(mission, [r.format(obsid=obsid) for r in ARCHIVE[mission]])
-    assert len(wanted) == {"ixpe": 18, "nicer": 14, "nustar": 35}[mission]
+    assert len(wanted) == {"ixpe": 18, "nicer": 18, "nustar": 35}[mission]
     assert sorted(requested) == [(HOST_ROOT[host], r) for r in wanted], "one open per wanted file, nothing else"
-    never = {"ixpe": ["event_l1/"], "nicer": ["xti/event_uf/", "xti/hk/", "log/"], "nustar": ["event_uf/"]}[mission]
+    never = {"ixpe": ["event_l1/"], "nicer": ["xti/event_cl/", "xti/products/", "log/"],
+             "nustar": ["event_uf/"]}[mission]
     assert not [u for u in listed if u.startswith(tuple(never))], listed
     [folder] = storelib.stage_in(summary["record"], tmp_path / "in")
     stored = sorted(str(p.relative_to(folder)) for p in folder.rglob("*") if p.is_file())
     assert stored == sorted([_plain(r) for r in wanted] + ["recipe.json"]) and summary["files"] == len(wanted)
-    level2 = LEVEL2_REL[mission].format(obsid=obsid).replace("_v01", "_v02")
-    assert (folder / _plain(level2)).read_bytes() == _fits(), "gunzipped at its path"
+    events = EVENTS_REL[mission].format(obsid=obsid).replace("_v01", "_v02")
+    assert (folder / _plain(events)).read_bytes() == _fits(), "gunzipped at its path"
+
+
+def test_the_nicer_selection_is_what_nicerl2_reads_and_never_the_archives_reduction():
+    """No store, no network: of NICER 6643010101's ObsID folder (its real file names), the fetch patterns
+    select the unfiltered events and housekeeping of every MPU and auxil/ (nicerl2's inputs, its help's
+    standard layout) and never the archive's cleaned events, ufa events, products or logs; every need pattern
+    names one of them."""
+    listing = [r.format(obsid="6643010101") for r in NICER_ARCHIVE]
+    picked = sorted(r for r in listing if any(heasarc.matches(r, p) for p in heasarc.NICER_FETCH))
+    assert picked == _wanted("nicer", listing) and len(picked) == 18
+    assert not [r for r in picked if r.startswith(("xti/event_cl/", "xti/products/", "log/"))]
+    assert all(any(heasarc.matches(r, p) for r in picked) for p in heasarc.NICER_NEED)
+    assert {p.split("/")[0] + "/" + p.split("/")[1] for p in heasarc.NICER_NEED if p.startswith("xti/")} == {
+        "xti/event_uf", "xti/hk"}
+    assert {"auxil/*.mkf*", "auxil/*.att*", "auxil/*.orb*"} <= set(heasarc.NICER_NEED)
 
 
 @pytest.mark.parametrize("mission, absent", [
     ("ixpe", "_det2_att_"), ("ixpe", "_det3_evt2_"), ("ixpe", "_all_orb_"),
-    ("nicer", "_0mpu7_cl.evt"), ("nicer", ".mkf"), ("nicer", ".att"),
+    ("nicer", "_uf.evt"), ("nicer", ".hk"), ("nicer", ".mkf"), ("nicer", ".att"), ("nicer", ".orb"),
     ("nustar", "B01_cl.evt"), ("nustar", "A_oa.fits"), ("nustar", "B_det1.fits"), ("nustar", "_mast.fits"),
     ("nustar", "_att.fits"), ("nustar", "A_fpm.hk")])
 def test_an_observation_lacking_a_needed_file_downloads_nothing(archive, mission, absent):
@@ -876,16 +894,16 @@ def test_live_the_ixpe_selection_of_01002901_holds_what_a_level2_analysis_reads(
 
 
 @pytest.mark.live
-def test_live_the_nicer_selection_of_6643010101_holds_what_nicerl3_reads():
-    """The archive's own folder index (listing only): the cleaned events (not the ufa events, which only 3C50
-    reads), the auxil/ files and the archive's xti/products/; nothing from xti/event_uf/, xti/hk/ or log/."""
+def test_live_the_nicer_selection_of_6643010101_holds_what_nicerl2_reads():
+    """The archive's own folder index (listing only): every MPU's unfiltered events and housekeeping and the
+    auxil/ files; nothing from xti/event_cl/ (the archive's cleaned events), xti/products/ or log/."""
     url = "https://heasarc.gsfc.nasa.gov/FTP/nicer/data/obs/2023_05//6643010101/"
     rels = heasarc.select(url, heasarc.NICER_FETCH, timeout_s=60)
-    assert [r for r in rels if r.startswith("xti/event_cl/")] == [
-        "xti/event_cl/ni6643010101_0mpu7_cl.evt.gz"]
+    assert [r for r in rels if r.startswith("xti/event_uf/")] == [
+        f"xti/event_uf/ni6643010101_0mpu{n}_uf.evt.gz" for n in range(7)]
+    assert [r for r in rels if r.startswith("xti/hk/")] == [f"xti/hk/ni6643010101_0mpu{n}.hk.gz" for n in range(7)]
     assert {"auxil/ni6643010101.att.gz", "auxil/ni6643010101.mkf.gz", "auxil/ni6643010101.orb.gz"} <= set(rels)
-    assert "xti/products/ni6643010101mpu7_sr.pha.gz" in rels
-    assert not any(r.startswith(("xti/event_uf/", "xti/hk/", "log/")) for r in rels)
+    assert not any(r.startswith(("xti/event_cl/", "xti/products/", "log/")) for r in rels)
     assert all(any(heasarc.matches(r, p) for r in rels) for p in heasarc.NICER_NEED)
 
 

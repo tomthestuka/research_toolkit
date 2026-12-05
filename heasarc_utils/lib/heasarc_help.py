@@ -29,8 +29,10 @@ TOOL = "research_toolkit.heasarc_utils.acquire"
 #: Bumped whenever what a download stores changes (the manifest's ``algorithm_version``): "2" stored of an
 #: IXPE observation only what a level-2 analysis reads (``heasarc.IXPE_FETCH``); "3" stores of every mission
 #: only what its analysis reads (``heasarc.NICER_FETCH``, ``heasarc.NUSTAR_FETCH``); "4" stores of NICER the
-#: cleaned events without the ufa events (SCORPEON, not 3C50, is the toolkit's NICER background).
-ALGORITHM_VERSION = "4"
+#: cleaned events without the ufa events (SCORPEON, not 3C50, is the toolkit's NICER background); "5" stores of
+#: NICER what ``nicerl2`` reads (``heasarc.NICER_FETCH``: unfiltered events, housekeeping, auxil/; never the
+#: archive's cleaned events or products) and names every mission's representative event file ``events``.
+ALGORITHM_VERSION = "5"
 #: The product kind of an archive download.
 KIND = "raw"
 #: How long a download may hold its claim (seconds): above the tool's call timeout ceiling (5 h,
@@ -46,10 +48,10 @@ def acquire(obsid: str, mission: str, *, host: str | None = None, chatter: bool 
     states the archive's processing and public date), then stores the observation as the product
     ``raw/<obsid>/<short hash>/`` in the mission's bucket of the store the process's keys reach (``storelib.store_name``):
     the files the mission's analysis reads (its profile's ``fetch`` patterns: IXPE ``event_l2/``,
-    ``auxil/``, a README, the ``hk/`` attitude and orbit files; NICER the cleaned events of ``xti/event_cl/``,
-    ``auxil/``, ``xti/products/``; NuSTAR ``event_cl/``, ``auxil/``, the ``hk/`` FPM and OBEB housekeeping) streamed file
+    ``auxil/``, a README, the ``hk/`` attitude and orbit files; NICER what ``nicerl2`` reads, ``xti/event_uf/``,
+    ``xti/hk/``, ``auxil/``; NuSTAR ``event_cl/``, ``auxil/``, the ``hk/`` FPM and OBEB housekeeping) streamed file
     by file into a temporary folder in the working folder, gunzipped, checked to hold the
-    representative level-2 event, and uploaded file by file with the ObsID folder's own layout
+    representative event file (``heasarc.MissionProfile.events``), and uploaded file by file with the ObsID folder's own layout
     (``event_l2/...``). When the store already holds this recipe, nothing is downloaded.
 
     Parameters
@@ -69,10 +71,11 @@ def acquire(obsid: str, mission: str, *, host: str | None = None, chatter: bool 
     Returns
     -------
     dict
-        ``{"obsid", "mission", "record", "level2_evt", "downloaded", "locked", "archive", "files"}``:
-        ``record`` the product's record (pass it to tools that read the observation), ``level2_evt``
-        the record of its level-2 event, ``downloaded`` false when the store already held it,
-        ``locked`` true when that event is GPG-encrypted, ``archive`` the master-table state the
+        ``{"obsid", "mission", "record", "events", "downloaded", "locked", "archive", "files"}``:
+        ``record`` the product's record (pass it to tools that read the observation), ``events``
+        the record of its representative event file (IXPE and NuSTAR: the level-2 event; NICER: MPU 0's
+        unfiltered events), ``downloaded`` false when the store already held it,
+        ``locked`` true when that file is GPG-encrypted, ``archive`` the master-table state the
         recipe holds, ``files`` how many files the product holds. A locked observation adds
         ``days_until_public`` and a ``note``.
 
@@ -82,7 +85,7 @@ def acquire(obsid: str, mission: str, *, host: str | None = None, chatter: bool 
         Unknown mission, ObsID not found, an archive folder other than the mission's, an archive
         folder lacking a file the mission's profile needs (``heasarc.IXPE_NEED``, ``NICER_NEED``,
         ``NUSTAR_NEED``), a transfer that fails, is cut short, stalls or outlasts ``timeout_s``, a file
-        that does not gunzip, or a download that does not yield the expected level-2 file. Nothing is stored on failure (the claim is
+        that does not gunzip, or a download that does not yield the expected representative event file. Nothing is stored on failure (the claim is
         given up with the reason).
     storelib.StoreError
         The store refused, or this process holds no store keys; ``storelib.ProductBusy`` while another
@@ -108,16 +111,16 @@ def acquire(obsid: str, mission: str, *, host: str | None = None, chatter: bool 
     def make(work):
         paths = heasarc.download_obsid(links, obsid, str(work), fetch=profile.fetch, need=profile.need, host=host,
                                        timeout_s=timeout_s)
-        level2 = profile.level2(paths, obsid)  # raises when the download holds no level-2 event
-        if not heasarc.is_locked(level2):
+        events = profile.events(paths, obsid)  # raises when the download holds no representative event file
+        if not heasarc.is_locked(events):
             # The recipe names the row's processing; the bytes must be that processing.
-            lag = heasarc.state_mismatch(state, str(work / level2))
+            lag = heasarc.state_mismatch(state, str(work / events))
             if lag:
                 raise heasarc.HeasarcError(
-                    f"{obsid}: the archive's level-2 file {level2} holds {lag}: the archive still serves an "
+                    f"{obsid}: the archive's event file {events} holds {lag}: the archive still serves an "
                     "older processing than its catalog names (it lags its catalog); nothing is stored. "
                     "Acquire it again later")
-        if public and heasarc.is_locked(level2):
+        if public and heasarc.is_locked(events):
             # The archive still serves the encrypted copy after the public date (a lag): storing it
             # under a public recipe would answer every later acquire of this state with it.
             raise heasarc.HeasarcError(
@@ -133,13 +136,13 @@ def acquire(obsid: str, mission: str, *, host: str | None = None, chatter: bool 
     folder_key = storelib.product_folder(out["record"])
     files = {posixpath.relpath(o["key"], folder_key): o for o in out["objects"]
              if o["key"] != out["record"]["key"]}
-    level2 = files[profile.level2(sorted(files), obsid)]
-    locked = heasarc.is_locked(level2["key"])
+    events = files[profile.events(sorted(files), obsid)]
+    locked = heasarc.is_locked(events["key"])
     summary = {
         "obsid": str(obsid),
         "mission": mission,
         "record": out["record"],
-        "level2_evt": {k: level2[k] for k in ("store", "bucket", "key", "version_id")},
+        "events": {k: events[k] for k in ("store", "bucket", "key", "version_id")},
         "downloaded": out["status"] == "stored",
         "locked": locked,
         "archive": {k: v for k, v in settings.items() if k != "mission"},

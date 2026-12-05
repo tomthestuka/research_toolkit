@@ -4,8 +4,10 @@
 
 # Maximum wall-clock runtime (seconds) per tool, by its short name, above the tool's own bound.
 # nicer_spect: nicerl3-spect's own bound (NICER.SPECT_TIMEOUT_S, 3000 s) plus staging and storing.
+# nicer_l2: nicerl2's own bound (NICER.NICERL2_TIMEOUT_S, 3600 s) plus staging and storing several GB.
 call_timeout_s:
   nicer_spect: 3600
+  nicer_l2: 7200
 
 # The software environment xspec_utils' tools run in (envs/xspec/, built by the runtime as ar-xspec).
 env: xspec

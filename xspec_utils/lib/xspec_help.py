@@ -122,13 +122,13 @@ def load_data(
     nicer : dict or list or None
         The record(s) of the product(s) holding each NICER ObsID's spectrum,
         responses and background, in *epoch* order: ``nicer_spect``'s product
-        (``nicerl3-spect``'s outputs in ``xti/event_cl/``, the SCORPEON model
-        script) or an archive download whose ``xti/products/`` holds the
-        archive's own (a static SCORPEON background file); ``NICER.products``
-        finds them.  The SCORPEON model attaches by :func:`load_scorpeon`, the
-        spectrum fits with cstat, and :func:`freeze_scorpeon_low_energy` applies
-        the thread's freezes; a static file must be a SCORPEON one
-        (``NICER.check_scorpeon_file``).  Required when ``'NICER'`` is in *epoch*.
+        (``spect/<obsid>/...``: ``nicerl3-spect``'s outputs in ``xti/event_cl/``,
+        made from ``nicer_l2``'s level-2 product, with the SCORPEON model script),
+        and no other (an archive download or a level-2 product is refused before
+        staging); ``NICER.products`` finds them.  The SCORPEON model attaches by
+        :func:`load_scorpeon`, the spectrum fits with cstat, and
+        :func:`freeze_scorpeon_low_energy` applies the thread's freezes.  Required
+        when ``'NICER'`` is in *epoch*.
     nustar : dict or list or None
         The record(s) of the product(s) holding each NuSTAR ObsID's grouped
         spectra, backgrounds, RMFs and ARFs (``products/``), in *epoch* order.
@@ -201,7 +201,9 @@ def load_data(
             raise ValueError(f'nicer_erange: notice a range within {_NICER.BAND[0]}-{_NICER.BAND[1]} keV, the '
                              f'channels nicerl3-spect marks good (its noticerange 22:1500); got {nicer_erange}')
     staged = staged or tempfile.mkdtemp(prefix='load_data-staged-')
-    folders = {inst: _staged_folders(inst, epoch.get(inst) or [], records, staged, read_only=(inst == 'IXPE'))
+    folders = {inst: _staged_folders(inst, epoch.get(inst) or [], records, staged, read_only=(inst == 'IXPE'),
+                                     kind=_NICER.KIND if inst == 'NICER' else None,
+                                     check=_NICER.check_spect if inst == 'NICER' else None)
                for inst, records in (('IXPE', ixpe), ('NICER', nicer), ('NuSTAR', nustar)) if inst in epoch}
 
     if clear_existing:
@@ -253,13 +255,11 @@ def load_data(
             result['NICER'] = {}
             for obs, folder in zip(epoch['NICER'], folders['NICER']):
                 found = _NICER.products(obs, folder)
-                bkg_file = found['background'].get('file')
                 if chatter:
                     print(f'NICER {obs} products: {found}')
 
-                for f in filter(None, (found['pha'], bkg_file)):
-                    with fits.open(f, mode='update') as hdul:
-                        hdul['SPECTRUM'].header['XFLT0001'] = 'Stokes:0'
+                with fits.open(found['pha'], mode='update') as hdul:
+                    hdul['SPECTRUM'].header['XFLT0001'] = 'Stokes:0'
 
                 # The SCORPEON threads' load order: data, response, ARF, then the background. Their
                 # "ignore bad" drops the channels nicerl3-spect flags outside its noticerange (0.22-15.01
@@ -268,23 +268,18 @@ def load_data(
                 AllData(f'{grp}:{spec_index} {found["pha"]}')
                 AllData(spec_index).response = found['rmf']
                 AllData(spec_index).response.arf = found['arf']
-                if bkg_file:
-                    _NICER.check_scorpeon_file(bkg_file)
-                    AllData(spec_index).background = bkg_file
-                else:
-                    load_scorpeon(found['background']['script'], spec_index, obs)
-                    # The thread: "Use the Poisson statistics ("cstat" or "pgstat") during fitting"; cstat
-                    # for this spectrum alone (pgstat needs a background spectrum; IXPE's Q and U keep chi).
-                    Fit.statMethod = f'cstat {spec_index}'
-                    print(f'NICER {obs}: spectrum {spec_index} fits with cstat (Poisson), as the NICER '
-                          'thread advises for a SCORPEON background model')
+                load_scorpeon(found['background'], spec_index, obs)
+                # The thread: "Use the Poisson statistics ("cstat" or "pgstat") during fitting"; cstat
+                # for this spectrum alone (pgstat needs a background spectrum; IXPE's Q and U keep chi).
+                Fit.statMethod = f'cstat {spec_index}'
+                print(f'NICER {obs}: spectrum {spec_index} fits with cstat (Poisson), as the NICER '
+                      'thread advises for a SCORPEON background model')
                 AllData(spec_index).ignore(
                     f'**-{nicer_erange[0]} {nicer_erange[1]}-**')
-                if not bkg_file:
-                    frozen = freeze_scorpeon_low_energy(spec_index, nicer_erange[0])
-                    if frozen:
-                        print(f'NICER {obs}: SCORPEON parameters frozen below {nicer_erange[0]} keV '
-                              f'(the NICER thread\'s rule): {", ".join(frozen)}')
+                frozen = freeze_scorpeon_low_energy(spec_index, nicer_erange[0])
+                if frozen:
+                    print(f'NICER {obs}: SCORPEON parameters frozen below {nicer_erange[0]} keV '
+                          f'(the NICER thread\'s rule): {", ".join(frozen)}')
                 result['NICER'][obs] = {'mpu7': [spec_index]}
                 if chatter:
                     print(f'Loaded NICER {obs}: group {grp}, spec {spec_index}')
@@ -516,10 +511,13 @@ def free_lines(free: dict) -> str:
         for n, values in free[part].items() for name, fit in values.items()])
 
 
-def _staged_folders(inst: str, obs_list: list, records, staged: str, *, read_only: bool) -> list:
+def _staged_folders(inst: str, obs_list: list, records, staged: str, *, read_only: bool,
+                    kind: str | None = None, check=None) -> list:
     """The staged folder of each ObsID of ``inst`` in ``obs_list``: ``records`` (one record or a list,
     one per ObsID in order, each naming its product's ``recipe.json``) staged below ``staged``. A record
-    whose key names another subject than its ObsID is refused."""
+    whose key names another subject than its ObsID, or another product kind than ``kind`` when one is
+    given (NICER: ``nicer_spect``'s ``spect``), or one ``check(record)`` refuses (NICER:
+    ``NICER.check_spect``), is refused before anything is staged."""
     import storelib
 
     records = [records] if isinstance(records, dict) else list(records or [])
@@ -535,6 +533,11 @@ def _staged_folders(inst: str, obs_list: list, records, staged: str, *, read_onl
         if len(parts) < 4 or parts[1] != str(obs):
             raise ValueError(f"{inst} {obs}: the record {record['key']} is a product of {parts[1:2] or '?'}, "
                              f"not of {obs}")
+        if kind is not None and parts[0] != kind:
+            raise ValueError(f"{inst} {obs}: pass nicer_spect's product ({kind}/{obs}/.../recipe.json, made from "
+                             f"nicer_l2's level-2 product), not {record['key']}")
+        if check is not None:
+            check(record)
     return storelib.stage_in(records, staged, read_only=read_only) if records else []
 
 

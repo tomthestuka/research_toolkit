@@ -11,8 +11,9 @@ with a file's size. A transfer with no byte for :data:`STALL_S` seconds, or past
 requests one tar of every link and reads the whole answer into memory before writing it, astroquery
 0.4.11 ``_download_heasarc`` -> ``_download_file(..., verbose=False)`` -> ``f.write(response.content)``.)
 
-The only per-mission knowledge — the master-table name, which file is the representative level-2 event,
-and which files of the ObsID folder a download fetches — lives in the ``MissionProfile`` registry
+The only per-mission knowledge — the master-table name, which file is the representative event file (the
+level-2 event of IXPE and NuSTAR, MPU 0's unfiltered events of NICER), and which files of the ObsID folder a
+download fetches — lives in the ``MissionProfile`` registry
 (``MISSIONS``, keyed by HEASARC's name for the mission), the single extension point here.
 
 The master-table row also states the observation's processing (``processing_date``,
@@ -211,14 +212,14 @@ def discover_master(mission: str):
 # --------------------------------------------------------------------------- #
 @dataclass(frozen=True)
 class MissionProfile:
-    """A mission's acquire knowledge: master table, level-2 representative, and what a download fetches.
+    """A mission's acquire knowledge: master table, representative event file, and what a download fetches.
 
     ``fetch`` holds glob patterns (:func:`matches`) of the paths below the ObsID folder a download
     fetches (what the mission's analysis reads, never the whole folder). ``need`` holds patterns each of
     which must match a fetched file, else the download fails before any transfer (so a needed file is
     never silently missing)."""
     catalog: str                                  # HEASARC master-table name
-    level2: Callable[[list[str], str], str]       # (paths below the ObsID folder, obsid) -> one of them
+    events: Callable[[list[str], str], str]       # (paths below the ObsID folder, obsid) -> one of them
     fetch: tuple[str, ...]
     need: tuple[str, ...] = ()
 
@@ -257,7 +258,7 @@ def _one(paths: list[str], obsid: str, folder: str, pattern: str, what: str) -> 
 _IXPE_BASE_EVT = re.compile(r"_det1_evt2_(?P<ver>v\d+)\.fits(?:\.gz)?$")
 
 
-def _ixpe_level2(paths: list[str], obsid: str) -> str:
+def _ixpe_events(paths: list[str], obsid: str) -> str:
     cands = [p for p in _in(paths, "event_l2", f"ixpe{obsid}_det1_evt2_*.fits*")
              if _IXPE_BASE_EVT.search(split_lock(posixpath.basename(p))[0])]
     base = _pick(cands)
@@ -266,18 +267,21 @@ def _ixpe_level2(paths: list[str], obsid: str) -> str:
     return base
 
 
-def _nicer_level2(paths: list[str], obsid: str) -> str:
-    return _one(paths, obsid, "xti/event_cl", "*mpu7_cl.evt*", "NICER level-2 cleaned event")
+def _nicer_events(paths: list[str], obsid: str) -> str:
+    """MPU 0's unfiltered events (the lowest MPU the download holds): a NICER download holds what ``nicerl2``
+    reads, no level-2 event (``xti/event_uf/ni<obsid>_0mpu<n>_uf.evt``; its headers carry the archive's
+    ``SOFTVER``/``CALDBVER``, checked on 1200120103 and 1133010132, 2026-12-04)."""
+    return _one(paths, obsid, "xti/event_uf", f"ni{obsid}_0mpu?_uf.evt*", "NICER unfiltered event file")
 
 
-def _nustar_level2(paths: list[str], obsid: str) -> str:
+def _nustar_events(paths: list[str], obsid: str) -> str:
     return _one(paths, obsid, "event_cl", f"nu{obsid}A01_cl.evt*", "NuSTAR level-2 cleaned event (FPMA)")
 
 
 #: Keyed by HEASARC's name for the mission, which is also its archive folder
 #: (``https://heasarc.gsfc.nasa.gov/FTP/<name>/``) and the store's bucket; ``acquire`` refuses a link
-#: naming another. A new mission: its master table (``discover_master``) and its level-2
-#: representative here. Chandra (``chanmaster``) and MAXI (``maximaster``) are on HEASARC; MAXI's
+#: naming another. A new mission: its master table (``discover_master``) and its representative
+#: event file here. Chandra (``chanmaster``) and MAXI (``maximaster``) are on HEASARC; MAXI's
 #: master table returns no ``locate_data`` link for its rows (checked 2026-11-04), so it needs a locator
 #: of its own before this engine can fetch it.
 #: What an IXPE level-2 analysis reads (user ruling 2026-11-29, "L2 only"): the level-2 events of the
@@ -295,22 +299,25 @@ IXPE_FETCH = ("event_l2/*", "auxil/*", "README*", "readme*", "hk/*_det[123]_att_
 IXPE_NEED = (*(f"{folder}/*_det{n}_{kind}_*.fits*" for n in (1, 2, 3)
                for folder, kind in (("event_l2", "evt2"), ("hk", "att"))), "hk/*_all_orb_*.fits*")
 
-#: What a NICER analysis from the cleaned events reads (user rulings 2026-11-30): ``nicerl3-spect`` and
-#: ``nicerl3-lc`` take the cleaned event file ``clfile`` (``$CLDIR/ni$OBSID_0mpu7_cl.evt``) and the filter
-#: file ``mkfile`` (``$INDIR/auxil/ni$OBSID.mkf``); the unfiltered-all file ``ufafile``
-#: (``$CLDIR/ni$OBSID_0mpu7_ufa.evt``) "is required for the 3c50 background model but not the SCORPEON or
-#: space weather background models" (HEASoft help ``nicerl3-spect``), and the toolkit's NICER background is
-#: SCORPEON (user ruling 2026-11-30), so the ufa file is not fetched; ``nicerarf`` takes the attitude as
-#: ``attfile``, "the filter file or a NICER niNNNNNNNNNN.att file" (HEASoft help ``nicerarf``); ``barycorr``
-#: takes the orbit file ``auxil/ni<obsid>.orb``. So: the cleaned events of ``xti/event_cl/``, every file of
-#: ``auxil/``, and the archive's own ``nicerl3-spect`` products ``xti/products/`` when it has them (pha,
-#: rmf, arf, sky arf, a SCORPEON background file; a few MB, e.g. 6643010101). Not fetched: the ufa events
-#: (the bulk of a bright observation, 2.15 of 3.56 GB for 6643010101), ``xti/event_uf/`` and ``xti/hk/``,
-#: which only ``nicerl2`` reads to re-screen the events, and ``log/``. Needed: the cleaned event, the
-#: filter file and the attitude file (all present in 1050360101, 4690010101, 6643010101 and 2587020105,
-#: checked 2026-11-30; their ``xti/event_cl/`` held only the cl and ufa events).
-NICER_FETCH = ("xti/event_cl/*_cl.evt*", "auxil/*", "xti/products/*")
-NICER_NEED = ("xti/event_cl/*_0mpu7_cl.evt*", "auxil/*.mkf*", "auxil/*.att*")
+#: What NICER's level-2 reduction reads (user ruling 2026-12-05: download and reduction are separate steps;
+#: ``xspec_utils.nicer_l2`` runs ``nicerl2`` on this download and every NICER spectrum or light curve reads its
+#: level-2 product). HEASARC does not reprocess old NICER data: "improvements are not regularly applied to old
+#: data in the archive ... it is always recommended to run nicerl2 on fresh data that you obtain from the NICER
+#: archive" (https://heasarc.gsfc.nasa.gov/docs/nicer/analysis_threads/nicerl2/); an old processing's cleaned
+#: events lack the FPM_SEL extension ``nicerarf`` reads and its filter file the SOLAR_PHI column SCORPEON reads
+#: (1200120103, 1133010132, 2026-12-04). ``nicerl2`` expects "the standard NICER directory layout:
+#: uncalibrated event files in $INDIR/xti/event_uf; MPU housekeeping data in $INDIR/xti/hk; and auxiliary
+#: files in $INDIR/auxil/", reads the filter file ``mkfile`` (``$INDIR/auxil/ni$OBSID.mkf``), the orbit file
+#: ``orbfile`` (``$INDIR/auxil/ni$OBSID.orb``) and the attitude file ``attfile`` (``$INDIR/auxil/ni$OBSID.att``)
+#: (HEASoft help ``nicerl2``); ``nicerarf`` later takes the attitude as ``attfile`` and ``barycorr`` the orbit
+#: file. So: every file of ``xti/event_uf/`` (each MPU's unfiltered events), ``xti/hk/`` (each MPU's
+#: housekeeping) and ``auxil/`` (attitude, orbit, filter and catalog files). Not fetched: the archive's own
+#: reduction, ``xti/event_cl/`` (cleaned and ufa events) and ``xti/products/``, which may be of an old
+#: processing, and ``log/``. Needed: an unfiltered event file, a housekeeping file, the filter, attitude and
+#: orbit files (all present in 6643010101, 1200120103 and 1133010132, checked 2026-11-30 and 2026-12-04).
+NICER_FETCH = ("xti/event_uf/*", "xti/hk/*", "auxil/*")
+NICER_NEED = ("xti/event_uf/*_0mpu?_uf.evt*", "xti/hk/*_0mpu?.hk*", "auxil/*.mkf*", "auxil/*.att*",
+              "auxil/*.orb*")
 #: What a NuSTAR analysis from the cleaned events reads (user ruling 2026-11-30): ``nuproducts`` reads,
 #: by default from its input directory, the cleaned event ``<stem><A|B>01_cl.evt``, the housekeeping file
 #: ``<stem><A|B>_fpm.hk``, the optical-axis file ``<stem><A|B>_oa.fits``, the DET1 reference file
@@ -332,9 +339,9 @@ NUSTAR_NEED = (*(f"{folder}/*{m}{kind}*" for m in "AB"
                "event_cl/*_mast.fits*", "auxil/*_att.fits*")
 
 MISSIONS: dict[str, MissionProfile] = {
-    "ixpe": MissionProfile(catalog="ixmaster", level2=_ixpe_level2, fetch=IXPE_FETCH, need=IXPE_NEED),
-    "nicer": MissionProfile(catalog="nicermastr", level2=_nicer_level2, fetch=NICER_FETCH, need=NICER_NEED),
-    "nustar": MissionProfile(catalog="numaster", level2=_nustar_level2, fetch=NUSTAR_FETCH, need=NUSTAR_NEED),
+    "ixpe": MissionProfile(catalog="ixmaster", events=_ixpe_events, fetch=IXPE_FETCH, need=IXPE_NEED),
+    "nicer": MissionProfile(catalog="nicermastr", events=_nicer_events, fetch=NICER_FETCH, need=NICER_NEED),
+    "nustar": MissionProfile(catalog="numaster", events=_nustar_events, fetch=NUSTAR_FETCH, need=NUSTAR_NEED),
 }
 
 
@@ -351,11 +358,12 @@ def profile(mission: str) -> MissionProfile:
 
 
 def file_state(path: str) -> dict:
-    """The processing keywords a level-2 file's own header states: ``{"SOFTVER", "CALDBVER"}``, each
+    """The processing keywords an event file's own header states: ``{"SOFTVER", "CALDBVER"}``, each
     from the primary header or else the first extension (``None`` where neither has it). HEASARC's
     master tables copy the processing script version into ``software_version`` and the CALDB version
     into ``caldb_version`` (checked 2026-11-10/11: IXPE 01250101, NuSTAR 30702017002 and NICER 4690010101, the
-    row's values against the level-2 event headers' ``SOFTVER``/``CALDBVER``)."""
+    row's values against the level-2 event headers' ``SOFTVER``/``CALDBVER``; NICER's unfiltered events carry
+    the same keywords, 1200120103 and 1133010132, 2026-12-04)."""
     from astropy.io import fits  # the archive environment holds it; imported where it is used
 
     out = {"SOFTVER": None, "CALDBVER": None}
@@ -369,7 +377,7 @@ def file_state(path: str) -> dict:
 
 
 def state_mismatch(state: dict, path: str) -> str | None:
-    """Why the level-2 file at ``path`` is not the processing the master-table ``state`` names, or
+    """Why the representative event file at ``path`` is not the processing the master-table ``state`` names, or
     ``None`` when its header agrees: its ``SOFTVER`` must equal the row's ``software_version`` (and be
     present when the row names one), its ``CALDBVER`` the row's ``caldb_version`` when both name one.
     The archive replaces files after its catalog row changes, so for a while the row can name a newer
@@ -457,9 +465,10 @@ def select(url: str, patterns, timeout_s: float = 300.0, deadline: float | None 
 #: a folder index or a file). HEASARC's server answers within seconds; five silent minutes is no slow link.
 STALL_S = 300.0
 #: The default budget of one ObsID's download, listing included (seconds). Derived from the largest
-#: selection seen and a slow link: NICER 2587020105 (the longest NICER exposure, 35 ks) selects 8.0 GB
-#: (compressed, as the archive serves it; listings of 2026-11-30) and NuSTAR and IXPE selections are
-#: smaller (2.0 GB for 30702017002, 1.6 GB for IXPE 01002901); this host fetched from HEASARC at 1.06 MB/s
+#: selection seen and a slow link: NICER 2587020105 (the longest NICER exposure, 35 ks) selects 3.3 GB of
+#: unfiltered events, housekeeping and auxil/ files (compressed, as the archive serves it; 2026-12-04; 8.0 GB
+#: when the cleaned and ufa events were fetched instead) and NuSTAR and IXPE selections are smaller (2.0 GB for
+#: 30702017002, 1.6 GB for IXPE 01002901); this host fetched from HEASARC at 1.06 MB/s
 #: and from its S3 copy at 1.8 MB/s (2026-11-30). 10 GiB at 1 MB/s takes 10,700 s; 4 h leaves a quarter
 #: for a slower link.
 TIMEOUT_S = 14400.0

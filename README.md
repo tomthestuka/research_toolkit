@@ -6,13 +6,14 @@ Orientation and conventions for coding agents: see [CLAUDE.md](CLAUDE.md). Each 
 ## Packages
 
 - [`xspec_utils/`](xspec_utils/README.md) — joint spectro-polarimetric analysis tools
-  (IXPE/NICER/NuSTAR) on HEASoft/XSPEC, and `nicer_spect`, the NICER spectral products with the
-  SCORPEON background model (`nicerl3-spect`), stored. *(LLM toolkit)*
+  (IXPE/NICER/NuSTAR) on HEASoft/XSPEC, and NICER's reduction, each step stored: `nicer_l2`, the
+  level-2 reduction of an archive download (`nicerl2`), then `nicer_spect`, the spectral products with
+  the SCORPEON background model (`nicerl3-spect`) made from it. *(LLM toolkit)*
 - [`heasarc_utils/`](heasarc_utils/README.md) — acquire: download archive data for an ObsID
   and store it as a product in the data store. It resolves the ObsID through `astroquery.heasarc`
   and streams, file by file, only what each mission's analysis reads: IXPE `event_l2/`, `auxil/`, a
-  README, the `hk/` attitude and orbit files; NICER the cleaned events of `xti/event_cl/`, `auxil/`,
-  `xti/products/`; NuSTAR `event_cl/`, `auxil/`, the `hk/` FPM and OBEB housekeeping. *(LLM toolkit)*
+  README, the `hk/` attitude and orbit files; NICER what `nicerl2` reads, `xti/event_uf/`, `xti/hk/`,
+  `auxil/` (never the archive's own reduction, which HEASARC does not redo for old data); NuSTAR `event_cl/`, `auxil/`, the `hk/` FPM and OBEB housekeeping. *(LLM toolkit)*
 - [`catalog_utils/`](catalog_utils/README.md) — `data_catalog`: the products the data store holds,
   each with its record, read-only. *(LLM toolkit)*
 - [`storelib/`](storelib/README.md) — the tools' one door to the data store: read a record's version,
@@ -83,8 +84,10 @@ one of that `recipe.json`. In this toolkit:
 - **bucket** = the mission, as HEASARC names it: `ixpe`, `nicer`, `nustar`;
 - **subject** = the ObsID, in the mission's native format (`01002901`, `4690010101`, `30702017002`);
 - **kind** = what the product is: `raw` (an archive download, laid out as HEASARC's ObsID folder:
-  `event_l2/...`, `xti/event_cl/...`, `event_cl/...`), `pha` (IXPE Stokes I/Q/U spectra), `spect`
-  (NICER spectral products with the SCORPEON background model, laid out as `nicerl3-spect` writes them
+  `event_l2/...`, `xti/event_uf/...`, `event_cl/...`), `pha` (IXPE Stokes I/Q/U spectra), `l2` (NICER's
+  level-2 reduction of a download by `nicerl2`: the cleaned events `xti/event_cl/ni<obsid>_0mpu7_cl.evt`
+  and the revised filter file `auxil/ni<obsid>.mkf`), `spect` (NICER spectral products, made from an `l2`
+  product, with the SCORPEON background model, laid out as `nicerl3-spect` writes them
   below the ObsID folder: `xti/event_cl/ni<obsid>mpu7_sr.pha`, ...);
 - **short hash** = the first digits of the product's recipe hash (tool, `algorithm_version`,
   settings and the records it read): the same recipe is made once, and a new one has its own folder.
@@ -160,3 +163,7 @@ reading the store without a `record` argument declares `reads: ["db"]` (`data_ca
   `nicerl3-spect` (SCORPEON model script, PyXspec) on a stored NICER download and stores its outputs as
   kind `spect`; `load_data` attaches the SCORPEON model, or the archive's static background of a raw
   product's `xti/products/`; `acquire` no longer fetches the ufa events (`algorithm_version` 4).
+- 2026-12-05 — NICER: download and reduction are separate steps (user ruling). `acquire` stores what
+  `nicerl2` reads (`xti/event_uf/`, `xti/hk/`, `auxil/`; `algorithm_version` 5, the result's `events` key
+  for every mission); the new `xspec_utils.nicer_l2` stores the level-2 reduction as kind `l2`;
+  `nicer_spect` reads only that product, and `load_data` only `nicer_spect`'s.
